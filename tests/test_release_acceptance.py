@@ -121,6 +121,13 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
 
     def test_keyboard_navigation_starts_on_tabs_and_follows_workflow_order(self):
         app = self.app
+
+        def press_tab(widget, modifier=""):
+            timestamp = int(time.monotonic() * 1000) & 0x7FFFFFFF
+            widget.event_generate(f"<{modifier}KeyPress-Tab>", time=timestamp)
+            widget.event_generate(f"<{modifier}KeyRelease-Tab>", time=timestamp + 1)
+            app.update()
+
         app.update()
         self.assertLess(app.tab_notebook.index(app.library_workflow),
                         app.tab_notebook.index(app.rules_panel))
@@ -128,22 +135,21 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         app.focus_force()
         app.tab_notebook.focus_set()
         app.update()
-        app.tab_notebook.event_generate("<Tab>")
-        app.update()
+        press_tab(app.tab_notebook)
         self.assertEqual("Getting started guide…", app.focus_get().cget("text"))
-        app.focus_get().event_generate("<Shift-Tab>")
-        app.update()
+        guide_button = app.focus_get()
+        press_tab(guide_button, "Shift-")
         self.assertIs(app.focus_get(), app.tab_notebook)
-        app.tab_notebook.event_generate("<Control-Tab>")
-        app.update()
+        press_tab(app.tab_notebook, "Control-")
         self.assertEqual(str(app.tags_panel), app.tab_notebook.select())
 
         app.tab_notebook.select(0)
         app.update()
+        app.focus_force()
         app.tab_notebook.focus_set()
-        app.update()
-        app.tab_notebook.event_generate("<Tab>")
-        app.update()
+        self.wait(lambda: app.focus_get() is app.tab_notebook)
+        press_tab(app.tab_notebook)
+        self.wait(lambda: app.focus_get() is guide_button)
         with mock.patch("tab_cover.open_guide") as guide:
             app.focus_get().invoke()
             app.update()

@@ -219,6 +219,17 @@ six-second worker-cleanup reproduction failed the old helper and passed the
 new one; all 47 preset/reviewed-plan checks passed locally. No production
 lease, cancellation, routing, or transfer behavior changed.
 
+Source `97bf9e5` passed complete Windows and Apple Silicon validation
+([Windows](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47316555133),
+[macOS](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47316555119)).
+Intel source passed; its bundled suite found one synthetic-keyboard failure:
+focus was on an entry instead of the guide button before invocation. The
+fixture now sends complete, timestamped Tab press/release pairs and waits for
+the actual notebook/guide focus acknowledgement. It does not resend keys,
+focus the guide directly, or remove traversal/order assertions. All 42 local
+workflow checks, including 20 extra navigation repetitions, passed. Native
+Intel validation of this fixture correction is still required.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
