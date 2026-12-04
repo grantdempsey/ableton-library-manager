@@ -2662,17 +2662,19 @@ class ListeningWindowTests(SoundMatchFixture):
                     tree.event_generate("<ButtonPress-1>", x=x, y=y, time=click_time)
                     self.tk.update()
                     tree.event_generate("<ButtonRelease-1>", x=x, y=y, time=click_time + 50)
-                    click_time += 1000
+                    click_time += 100
                     self.tk.update()
                     values = [tree.set(row, column) for row in tree.get_children()]
                     self.assertEqual(sorted(values, key=str.casefold, reverse=reverse), values)
                     self.assertFalse(window.checked_paths)
+                    self.assertEqual([], self.browser.played)
                     self.assertEqual((selected,), tree.selection())
                     self.assertEqual([chosen], window.selected_paths())
                     self.assertTrue(
                         tree.heading(column, "text").endswith("v" if reverse else "^"),
                         f"Heading {tree.heading(column, 'text')!r}; reverse={reverse}; "
-                        f"focus={window.focus_displayof()}",
+                        f"focus={window.focus_displayof()}; row={tree.identify_row(y)!r}; "
+                        f"column={tree.identify_column(x)}",
                     )
                     self.assertIn("Sorted by", window.status.get())
                     self.assertEqual(0.0, tree.yview()[0])

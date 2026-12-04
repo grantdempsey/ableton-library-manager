@@ -76,6 +76,13 @@ Six focused checks passed locally, and the themed folder-review window was
 visually checked at its actual minimum size with disposable sounds; no
 personal-library window was changed. These are not substitutes for green CI.
 
+The `3290eb4` Apple Silicon run passed all source cases except the heading
+click test. A local rapid-click regression then reproduced unintended playback
+from heading double-clicks: the row-playback binding did not check the clicked
+region. Row-release/playback handlers now ignore headings without swallowing Tk's built-in
+heading sorting. The regression continues to require ascending/descending
+sorts, unchanged selections/checks, and no playback from heading clicks.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
