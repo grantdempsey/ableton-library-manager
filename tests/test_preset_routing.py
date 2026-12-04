@@ -10,6 +10,7 @@ from unittest import mock
 
 import sorter_engine
 import serum_presets
+import library_jobs
 
 
 class ImmediateWindow:
@@ -43,6 +44,12 @@ class PresetRoutingTests(unittest.TestCase):
             patcher = mock.patch.object(sorter_engine, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        jobs = mock.patch.object(
+            library_jobs, "coordinator",
+            library_jobs.LibraryJobCoordinator(Path(self.root) / "library_jobs.lock"),
+        )
+        jobs.start()
+        self.addCleanup(jobs.stop)
         sorter_engine.load_external_config()
 
     def run_sorter(self, source, destination, *, preview_only=False, copy_mode=False):
@@ -53,8 +60,19 @@ class PresetRoutingTests(unittest.TestCase):
             preview_only=preview_only, copy_mode=copy_mode,
             smart_learning_enabled=False,
         )
+
+        def finish():
+            sorter.cancel()
+            if sorter.worker_thread is not None:
+                sorter.worker_thread.join(30)
+                self.assertFalse(sorter.worker_thread.is_alive(), "sorter cleanup did not finish")
+
+        self.addCleanup(finish)
         sorter.start_parallel_sort()
-        self.assertTrue(completed.wait(5), "sorter did not complete")
+        self.assertIsNotNone(sorter.worker_thread)
+        sorter.worker_thread.join(30)
+        self.assertFalse(sorter.worker_thread.is_alive(), "sorter did not finish")
+        self.assertTrue(completed.is_set(), "sorter did not report completion")
         self.assertEqual([], sorter.operation_errors)
         self.assertEqual(0, sorter.stats["Errors/Skipped Files"])
         return sorter

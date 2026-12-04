@@ -202,6 +202,23 @@ existing path setup. The exact `runpy` entry and shared runner passed a
 focused check against the older disposable extracted Windows package; that
 entry-point check does not certify the current candidate's binaries.
 
+Source `67e2128` passed both complete macOS workflows
+([run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47313430494)).
+Windows Python 3.14 source passed, but Python 3.11 timed out first in a
+preset-routing fixture's five-second callback wait. Its still-running workers
+then encountered restored/repatched globals and removed fixture files,
+producing busy-library and locked-database cascades. No off-thread Tk
+deallocation warnings were reported in that run.
+
+The preset helper now uses a per-fixture coordinator, waits for the actual
+worker thread to finish, requires its completion notification, and registers
+cancel/join cleanup before patched state or files can be removed. Its
+30-second bounded join follows the existing reviewed-plan fixtures rather than
+treating five seconds as a preset-routing performance requirement. A controlled
+six-second worker-cleanup reproduction failed the old helper and passed the
+new one; all 47 preset/reviewed-plan checks passed locally. No production
+lease, cancellation, routing, or transfer behavior changed.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
