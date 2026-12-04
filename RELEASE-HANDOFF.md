@@ -94,6 +94,24 @@ requires the stopping error, retained ownership, no replacement helper, and
 confirmed process cleanup before playback can be considered stopped. No
 production playback timeout, protection, or error reporting was relaxed.
 
+Source `0ab11da` passed Apple Silicon source acceptance and built its app,
+but bundled validation rejected PortAudio. The verifier compared resolved
+native paths against Resources alone; PyInstaller relocates macOS binaries
+to Frameworks and cross-links the bundle directories. Validation now requires
+the exact collected native library, resolved inside the same package; host
+libraries, outward-pointing links, and unrelated bundled files remain rejected.
+Both PortAudio and libsndfile use this check.
+
+The same revision's Windows Python 3.11 source process aborted with
+`Tcl_AsyncDelete: async handler deleted by the wrong thread`. A held-decoder
+regression reproduced a waveform worker retaining its destroyed Tk preview.
+The worker now captures a plain seeking flag instead of the preview, allowing
+the UI object to be collected on the main thread while decoding is still
+running. All 21 focused waveform/build checks passed locally (one Windows
+symlink-privilege skip; real symlinks are covered on macOS). The full suite and
+current platform checks remain required; this is not proof of the original
+device-dependent playback crash's exact cause.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence

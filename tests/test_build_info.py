@@ -2,6 +2,7 @@ import json
 import hashlib
 import importlib.machinery
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from unittest import mock
 import build_app
 import sound_match
 import build_info
+from verify_windows_bundle import is_bundled_library
 
 
 class BuildInfoTests(unittest.TestCase):
@@ -46,6 +48,33 @@ class BuildInfoTests(unittest.TestCase):
         with mock.patch.object(build_info.sys, "frozen", False, create=True):
             self.assertEqual("development", build_info.metadata()["kind"])
             self.assertIn("Development", build_info.display_version())
+
+    def test_audio_validation_requires_the_collected_library_inside_the_package(self):
+        package = self.root / "Player.app"
+        library = package / "Contents" / "Frameworks" / "libportaudio.dylib"
+        host_library = self.root / "libportaudio.dylib"
+        other_library = library.with_name("another.dylib")
+        self.assertTrue(is_bundled_library(library, package, [library]))
+        self.assertFalse(is_bundled_library(host_library, package, [host_library]))
+        self.assertFalse(is_bundled_library(other_library, package, [library]))
+
+    @unittest.skipIf(os.name == "nt", "Creating symlinks requires Windows privileges.")
+    def test_audio_validation_resolves_framework_links_but_rejects_host_links(self):
+        package = self.root / "Player.app"
+        resources = package / "Contents" / "Resources"
+        frameworks = package / "Contents" / "Frameworks"
+        resources.mkdir(parents=True)
+        frameworks.mkdir()
+        library = frameworks / "libportaudio.dylib"
+        library.write_bytes(b"bundled")
+        resource_link = resources / library.name
+        resource_link.symlink_to(library)
+        self.assertTrue(is_bundled_library(library, package, [resource_link]))
+        host_library = self.root / library.name
+        host_library.write_bytes(b"host")
+        resource_link.unlink()
+        resource_link.symlink_to(host_library)
+        self.assertFalse(is_bundled_library(host_library, package, [resource_link]))
 
     def test_packaged_identity_and_missing_or_invalid_metadata(self):
         data = {"schema": 1, "kind": "packaged", "source_sha256": "a" * 64,

@@ -1,5 +1,6 @@
 import os
 import array
+import gc
 import sys
 import tempfile
 import threading
@@ -7,6 +8,7 @@ import time
 import tkinter as tk
 import unittest
 import wave
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -894,6 +896,42 @@ class WaveformPreviewTests(unittest.TestCase):
                     root.update()
                     time.sleep(0.01)
                 self.assertEqual(expected, preview._message)
+
+    def test_closing_waveform_does_not_leave_tk_owned_by_its_worker(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        started = threading.Event()
+        finished = threading.Event()
+
+        def read(_path):
+            started.set()
+            try:
+                if not release.wait(5):
+                    raise OSError("The test did not release waveform reading.")
+                return [(0.2, 0.2)], False
+            finally:
+                finished.set()
+
+        with mock.patch.object(waveform_preview, "read_waveform", side_effect=read):
+            preview = waveform_preview.WaveformPreview(root)
+            preview.canvas.pack()
+            preview.select(("sound.wav",))
+            deadline = time.monotonic() + 5
+            while not started.is_set() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertTrue(started.is_set())
+            preview.canvas.destroy()
+            reference = weakref.ref(preview)
+            del preview
+            gc.collect()
+            try:
+                self.assertIsNone(reference())
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(5))
 
     def test_audible_sampled_waveform_has_no_text_overlay(self):
         with mock.patch.object(waveform_preview.tk, "Canvas") as canvas_type:

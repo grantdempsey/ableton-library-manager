@@ -16,10 +16,17 @@ import tempfile
 import unittest
 from unittest import mock
 
-from PyInstaller.archive.readers import CArchiveReader
+
+def is_bundled_library(library, package, candidates):
+    resolved = Path(library).resolve()
+    return resolved.is_relative_to(package.resolve()) and any(
+        resolved == candidate.resolve() for candidate in candidates
+    )
 
 
 def main():
+    from PyInstaller.archive.readers import CArchiveReader
+
     sys.dont_write_bytecode = True
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     parser = argparse.ArgumentParser(description=__doc__)
@@ -56,11 +63,12 @@ def main():
     bundled = archive.open_embedded_archive("PYZ.pyz")
     if "soundfile" not in bundled.toc:
         raise RuntimeError("SoundFile module is missing from the executable")
-    if "sounddevice" not in bundled.toc or not any(
-        path.is_file() and path.name.lower().startswith("libportaudio")
+    playback_libraries = [
+        path for path in package.rglob("*")
+        if path.is_file() and path.name.lower().startswith("libportaudio")
         and "-asio" not in path.name.lower()
-        for path in package.rglob("*")
-    ):
+    ]
+    if "sounddevice" not in bundled.toc or not playback_libraries:
         raise RuntimeError("Bundled in-app player (SoundDevice/PortAudio) is missing")
     for name in ("sounddevice", "portaudio"):
         if not (internal / "licenses" / name / "LICENSE").is_file():
@@ -133,11 +141,14 @@ def main():
     if not sound_match.verify_model_file(model):
         raise RuntimeError("Bundled audio analysis model is damaged or incomplete")
     import sounddevice
-    if not Path(sounddevice._libname).resolve().is_relative_to(internal):
-        raise RuntimeError("Playback validation loaded a host PortAudio library instead of the bundle")
+    if not is_bundled_library(sounddevice._libname, package, playback_libraries):
+        raise RuntimeError(
+            "Playback validation loaded a host PortAudio library instead of the bundle: "
+            f"{sounddevice._libname}"
+        )
     import soundfile
     decoder_path = getattr(soundfile, "_full_path", None)
-    if (decoder_path is None or not Path(decoder_path).resolve().is_relative_to(internal)
+    if (decoder_path is None or not is_bundled_library(decoder_path, package, audio_libraries)
             or "_libname" in vars(soundfile)):
         raise RuntimeError("Audio validation loaded a host decoder instead of bundled libsndfile")
     for variable, folder in (("TCL_LIBRARY", "_tcl_data"), ("TK_LIBRARY", "_tk_data")):

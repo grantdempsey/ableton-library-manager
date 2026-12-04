@@ -224,6 +224,7 @@ class WaveformPreview:
         if self._running or self._path is None:
             return
         path, generation, results = self._path, self._generation, self._results
+        seeking = self._on_seek is not None
         self._running = True
 
         def worker():
@@ -231,7 +232,7 @@ class WaveformPreview:
             try:
                 try:
                     result = read_waveform(path)
-                    if self._on_seek is not None:
+                    if seeking:
                         duration = _read_duration(path)
                         if duration is None:
                             probe = shutil.which("ffprobe") or shutil.which("ffprobe.exe")
