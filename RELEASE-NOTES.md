@@ -1,19 +1,22 @@
-# v2.2.0-rc.11
+# v2.2.0-rc.12
 
 This is an **unsigned prerelease for testing**, not a signed/notarized stable
 distribution. Keep normal OS protections enabled. If the app is blocked, record
 the message; do not disable protections or remove quarantine.
 
-These notes describe rc.11, not the older published rc.9 downloads. Release
+These notes describe rc.12, not the older published rc.9 downloads. Release
 publication requires Windows and both macOS validation jobs to pass for the
 same clean source revision.
 
 ## What's new
 
 - Corrected release dependency pins for Python 3.11 and Intel Macs. Intel Mac
-  packages use Python 3.13 and ONNX Runtime 1.23.2; Windows and Apple Silicon
-  retain Python 3.14 and ONNX Runtime 1.32.0. The rc.10 build was blocked before
-  publication by these dependency checks.
+  packages use Python 3.13 and ONNX Runtime 1.23.2. Apple Silicon uses Python
+  3.13 and ONNX Runtime 1.32.0; Windows uses Python 3.14.8 and ONNX Runtime
+  1.32.0. Release packages retain Tk 8.6; newer macOS Tk 9 failed UI checks.
+  rc.10 and rc.11 were blocked before publication by validation checks.
+- Review tables reserve room for visible rows when native font metrics or
+  additional listening details need a taller minimum window.
 
 - Windows sample-review windows can be minimized and restored without losing
   pending marks. The main window remains blocked until the review closes.

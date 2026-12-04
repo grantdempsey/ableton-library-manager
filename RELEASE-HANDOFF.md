@@ -2,7 +2,7 @@
 
 Updated December 3, 2026 (local audit).
 
-## Authorized publication and rc.11 preparation — December 3, 2026
+## Authorized publication and rc.12 preparation — December 3, 2026
 
 The user approved committing, pushing, tagging and publishing the unsigned
 prerelease after Windows and both macOS checks pass. The local test
@@ -19,11 +19,27 @@ on `release/v2.2.0-rc.10` with tag `v2.2.0-rc.10`. Its gated
 correctly blocked publication: NumPy 2.5.5 requires Python 3.12+, and ONNX
 Runtime 1.32.0 has no Intel Mac wheels. The failed tag will not be moved.
 
-The corrected candidate is **v2.2.0-rc.11**. Python 3.11 selects NumPy 2.4.6;
+The rc.11 dependency correction selected NumPy 2.4.6 for Python 3.11;
 newer runtimes retain 2.5.5. Intel macOS uses Python 3.13 and ONNX Runtime
 1.23.2, the last published Intel wheel. Other targets retain ONNX Runtime
 1.32.0. These choices were checked against published package metadata;
 current-revision source, bundled and native CI must still pass.
+
+The rc.11 tag at `8f0a3c0aa65d0b4c2bf35e2cc0db345d70aaf1cc`
+passed all dependency installations, but
+[its run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47280090511)
+failed macOS source acceptance. Apple Silicon's Python 3.14.10 supplied Tk
+9.0.4, with selection and layout differences; the Python 3.13 Intel run
+had fewer failures. Neither candidate was published.
+
+The current candidate is **v2.2.0-rc.12**. Both Macs use Python 3.13/Tk 8.6;
+Windows packaging and upper-end source tests use the locally verified Python
+3.14.8 instead of a floating patch release. Review tables increase their
+minimum window height when native metrics or extra details would hide rows.
+The POSIX permission test now uses valid WAV data rather than an invalid
+audio fixture that correctly remains at its source. Native heading-click
+tests allow geometry and press events to settle; cancellation fixtures allow
+slower runners to reach Stop. Assertions and platform publication gates remain.
 
 ## Historical rc.10 local release preparation — December 3, 2026
 
@@ -64,7 +80,7 @@ Remaining publication steps for the corrected candidate:
 
 1. Keep the approved unsigned-prerelease scope while extended native acceptance
    and the underlying playback fault remain unresolved.
-2. Commit the dependency correction as rc.11 without rewriting the rc.10 tag.
+2. Validate rc.12 corrections without rewriting the rc.10 or rc.11 tags.
 3. Push the reviewed revision for Windows and both macOS CI checks. The existing
    `v*-rc.*` tag workflow automatically publishes an unsigned prerelease only
    after both platform workflows pass and their clean source identities match.

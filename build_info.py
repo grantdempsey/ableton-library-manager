@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 
-VERSION = "2.2.0-rc.11"
+VERSION = "2.2.0-rc.12"
 
 
 def source_paths(root):

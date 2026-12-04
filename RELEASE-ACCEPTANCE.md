@@ -8,12 +8,15 @@ Unsigned/ad-hoc signatures do not establish trusted publisher identity.
 
 ## Current checkout and release gates
 
-The prepared release version is **v2.2.0-rc.11**, not yet published.
+The prepared release version is **v2.2.0-rc.12**, not yet published.
 The rc.10 publication attempt at source `9517ddf` failed dependency installation
 on Python 3.11 and Intel macOS, so it did not publish. rc.11 keeps the Python
 3.11 floor, uses compatible NumPy pins, and builds Intel macOS with Python
 3.13 and the last available Intel ONNX Runtime wheel. Fresh validation of
-every target remains required.
+every target remains required. rc.11 passed those dependency installations but
+failed macOS source acceptance. rc.12 uses Tk 8.6 release runtimes (Windows
+Python 3.14.8; both Macs Python 3.13), reserves usable review-table height,
+and corrects fixture audio and native event timing without dropping checks.
 
 The earlier local Windows checkout is
 `release_builds/AbletonLibraryManager-v2.2.0-rc.10-windows-local-test-6b0256287d65.zip`.

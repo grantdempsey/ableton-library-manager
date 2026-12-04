@@ -5181,6 +5181,7 @@ class OrganizeTab(ttk.Frame):
         )
         model_binding = root.bind("<<ClutterReviewChanged>>", refresh_model, add="+")
         window.bind("<Escape>", lambda _event: close_window())
+        gui_theme.keep_table_visible(window, tree)
         block_review_owners()
         tree.focus_set()
         if start_archive_paths:

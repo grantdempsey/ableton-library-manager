@@ -380,6 +380,22 @@ def center_window(window, anchor):
     window.geometry(offset(x, screen_width, width) + offset(y, screen_height, height))
 
 
+def keep_table_visible(window, tree, minimum_height=80):
+    """Reserve usable table space when native font metrics or review details grow."""
+    def fit(_event=None):
+        minimum_width, current_minimum = window.minsize()
+        needed = min(
+            window.winfo_height() - tree.winfo_height() + minimum_height,
+            window.winfo_screenheight() - 80,
+        )
+        if needed > current_minimum:
+            window.minsize(minimum_width, needed)
+
+    window.update_idletasks()
+    tree.bind("<Configure>", fit, add="+")
+    fit()
+
+
 def make_table_sortable(tree, *, keys=None, marks=None, on_sorted=None, row_filter=None):
     """Sort a non-paged table without changing its row identities or selection.
 

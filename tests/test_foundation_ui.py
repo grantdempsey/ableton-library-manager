@@ -1481,7 +1481,7 @@ class FoundationUiTests(unittest.TestCase):
         def loading(_root, _folder, *, cancel_event, progress_callback):
             progress_callback("Preparing folder review...")
             started.set()
-            if not cancel_event.wait(5):
+            if not cancel_event.wait(30):
                 raise RuntimeError("The test did not stop folder loading.")
             raise sorter_engine.BloatAnalysisCancelled("Stopped")
 
@@ -6819,6 +6819,24 @@ class FoundationUiTests(unittest.TestCase):
         self.assertTrue(any("add the folder in XO and check the sounds" in text for text in xo_labels))
         browser = TagsTab(root)
         self.assertNotIn("xo_button", browser.__dict__)
+
+    def test_review_table_keeps_rows_visible_when_details_grow(self):
+        root = self.create_root()
+        root.geometry("640x400")
+        root.minsize(640, 400)
+        details = tk.Frame(root, height=260)
+        details.pack(side="bottom", fill="x")
+        tree = ttk.Treeview(root)
+        tree.pack(fill="both", expand=True)
+        gui_theme.keep_table_visible(root, tree)
+        root.update()
+        self.assertGreaterEqual(tree.winfo_height(), 80)
+        details.configure(height=380)
+        root.update()
+        self.assertGreaterEqual(tree.winfo_height(), 80)
+        self.assertGreater(root.minsize()[1], 400)
+        self.assertEqual(640, root.minsize()[0])
+        self.assertLessEqual(root.minsize()[1], root.winfo_screenheight() - 80)
 
     def test_shared_polish_keeps_controls_visible_at_minimum_size(self):
         path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "AbletonLibraryManager.pyw")

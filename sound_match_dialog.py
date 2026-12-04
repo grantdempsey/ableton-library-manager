@@ -1397,6 +1397,7 @@ class ListeningWindow(_SoundTableWindow):
         else:
             self.refresh_state(review=True)
         self.after(1000, self._notice_new_work)
+        gui_theme.keep_table_visible(self, self.tree)
         gui_theme.center_window(self, parent or browser)
 
     def toggle_check(self, event):

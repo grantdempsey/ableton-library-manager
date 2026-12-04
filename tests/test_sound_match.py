@@ -2640,6 +2640,7 @@ class ListeningWindowTests(SoundMatchFixture):
         window.set_running(True)
         window.show_review(summary)
         self.wait(window, lambda: not window.running)
+        self.tk.update()
         tree = window.tree
         selected = tree.get_children()[30]
         tree.selection_set(selected)
@@ -2647,6 +2648,8 @@ class ListeningWindowTests(SoundMatchFixture):
         for column in tree["columns"]:
             with self.subTest(column=column):
                 row = tree.get_children()[0]
+                tree.see(row)
+                self.tk.update()
                 x, _y, width, _height = tree.bbox(row, column)
                 x += width // 2
                 y = 8
@@ -2655,6 +2658,7 @@ class ListeningWindowTests(SoundMatchFixture):
                     tree.yview_moveto(1)
                     tree.event_generate("<Motion>", x=x, y=y)
                     tree.event_generate("<ButtonPress-1>", x=x, y=y)
+                    self.tk.update()
                     tree.event_generate("<ButtonRelease-1>", x=x, y=y)
                     self.tk.update()
                     values = [tree.set(row, column) for row in tree.get_children()]
@@ -2667,10 +2671,13 @@ class ListeningWindowTests(SoundMatchFixture):
                     if column == "now":
                         self.assertIn("All 120 suggestions have the same value: One Shot folder",
                                       window.status.get())
+        tree.see(tree.get_children()[0])
+        self.tk.update()
         x, _y, width, _height = tree.bbox(tree.get_children()[0], "#0")
         for direction in ("first", "last"):
             tree.event_generate("<Motion>", x=x + width // 2, y=8)
             tree.event_generate("<ButtonPress-1>", x=x + width // 2, y=8)
+            self.tk.update()
             tree.event_generate("<ButtonRelease-1>", x=x + width // 2, y=8)
             self.tk.update()
             self.assertIn(f"marked sounds {direction}", window.status.get())

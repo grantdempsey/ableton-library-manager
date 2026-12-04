@@ -635,7 +635,7 @@ reconciliation is not covered.
 
 ## Distribution status
 
-The next candidate, **v2.2.0-rc.11**, is being prepared for Windows x64, macOS
+The next candidate, **v2.2.0-rc.12**, is being prepared for Windows x64, macOS
 Apple Silicon and macOS Intel. See [candidate release notes](RELEASE-NOTES.md)
 for changes and known limitations. It is not yet published.
 The published candidate remains **v2.2.0-rc.9**; its assets predate the current
@@ -1291,6 +1291,9 @@ For Intel Macs, use Python 3.11–3.13: the last available Intel ONNX Runtime
 wheel is 1.23.2 and does not support Python 3.14. Apple Silicon and Windows
 use ONNX Runtime 1.32.0. Python 3.11 uses NumPy 2.4.6; newer runtimes use
 NumPy 2.5.5. The dependency file selects these compatible pins automatically.
+Release packages use Python 3.14.8 on Windows and Python 3.13 on both Macs,
+with Tk 8.6. Python 3.14's newer macOS Tk 9 runtime failed selection and
+minimum-layout checks and is not certified for this release.
 
 ```powershell
 python -m pip install -r requirements-build.txt
@@ -1313,13 +1316,13 @@ After validation, call `housekeeping.mark_validated(candidate)` to record that
 boundary. Protected storage can exceed the target; no release or backup is
 silently deleted to enforce a quota.
 
-The Windows validation workflow tests Python 3.11 and 3.14 and prepares native
+The Windows validation workflow tests Python 3.11 and 3.14.8 and prepares native
 build, bundled-code, clean archive and fresh/upgrade/extracted startup gates.
 Adding the workflow is not evidence of a successful remote run.
 
 macOS builds must be produced on a Mac; a Windows build is not a Mac app.
 The manual `macOS release validation` GitHub workflow prepares separate Apple
-Silicon (Python 3.14) and Intel (Python 3.13) runs: source tests, native PyInstaller builds, embedded-code
+Silicon and Intel runs (Python 3.13): source tests, native PyInstaller builds, embedded-code
 fixtures, and fresh/upgrade startup plus native Quit smoke. The prepared workflow
 passed on both architectures in
 [run 40620273566](https://github.com/grantdempsey/ableton-library-manager/actions/runs/40620273566)
