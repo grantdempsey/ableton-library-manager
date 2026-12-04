@@ -149,6 +149,25 @@ during cleanup, and explicitly asserts that no error dialog was requested.
 The actual Stop/result assertions and five-second post-cancel deadline remain.
 All 21 related duplicate, folder-hint, and cancellation checks passed locally.
 
+Source `9fa8152` passed all Apple Silicon source, bundled, native fresh/upgrade,
+and extracted-archive checks
+([run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47298898568)).
+Intel source acceptance still failed folder cancellation after the full
+30-second fake-worker wait. A controlled continuously replenished Tk event
+queue reproduced that exact failure locally in 30.6 seconds: `update()` did
+not return to the test's Stop invocation until the held worker timed out.
+Using layout-only updates while work is deliberately held, followed by full
+event processing after Stop, passed the same reproduction in 0.8 seconds.
+The folder fixture now includes the busy-event regression; both cancellation
+fixtures retain real Stop, result-preservation, error, and completion-deadline
+assertions. All 21 related checks passed again locally in 8.4 seconds.
+This corrects test event pumping, not production cancellation or its timeouts.
+Both Windows source runtimes and bundled/native/extracted-package validation
+also passed at `9fa8152`
+([run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47298898688)).
+Current-revision native validation, including Intel, remains required before
+tagging.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence

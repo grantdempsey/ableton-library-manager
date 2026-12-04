@@ -1492,7 +1492,16 @@ class FoundationUiTests(unittest.TestCase):
                 mock.patch("tab_organize.messagebox.showerror") as error:
             panel.open_folder_review()
             self.assertTrue(started.wait(5))
-            root.update()
+            self.addCleanup(panel._folder_review_cancel.set)
+
+            # Native progress animation can keep the event queue continuously busy.
+            def redraw():
+                if panel._folder_review_queue is not None:
+                    root.after(1, redraw)
+                    time.sleep(0.01)
+
+            root.after(0, redraw)
+            root.update_idletasks()
             self.assertEqual("normal", str(workflow.refine_stop_button.cget("state")), str(error.call_args))
             workflow.refine_stop_button.invoke()
             deadline = time.monotonic() + 5
@@ -1565,12 +1574,12 @@ class FoundationUiTests(unittest.TestCase):
             workflow.refine_clutter_button.invoke()
             self.assertTrue(started.wait(5))
             self.addCleanup(workflow.organize_panel._bloat_report_cancel_event.set)
-            root.update()
+            root.update_idletasks()
             self.assertEqual("normal", str(workflow.refine_review_button.cget("state")))
             self.assertEqual("normal", str(workflow.refine_stop_button.cget("state")))
             self.assertTrue(workflow.refine_progress.winfo_ismapped())
             workflow.refine_clutter_button.invoke()
-            root.update()
+            root.update_idletasks()
             hub = workflow.organize_panel._bloat_hub
             self.assertTrue(hub.winfo_exists())
             start_button = next(
@@ -1581,10 +1590,10 @@ class FoundationUiTests(unittest.TestCase):
             )
             self.assertEqual("disabled", start_button.cget("state"))
             workflow.show_mode("organize")
-            root.update()
+            root.update_idletasks()
             self.assertNotIn("bloat", workflow.organize_panel.plan_summary_var.get().lower())
             workflow.show_mode("refine")
-            root.update()
+            root.update_idletasks()
             workflow.refine_stop_button.invoke()
             deadline = time.monotonic() + 5
             while workflow.organize_panel._bloat_report_queue is not None and time.monotonic() < deadline:
