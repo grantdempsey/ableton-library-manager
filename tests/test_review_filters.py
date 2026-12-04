@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 import unittest
 from unittest import mock
+import weakref
 
 import gui_theme
 from review_filters import ReviewFilters, TreeReviewFilters
@@ -51,6 +52,23 @@ class ReviewFilterTests(unittest.TestCase):
             self.root.update()
             time.sleep(0.01)
         self.assertTrue(condition())
+
+    def test_destroy_releases_filter_without_disabling_shared_text_variable(self):
+        text = tk.StringVar(self.root)
+        other_listener = mock.Mock()
+        text.trace_add("write", other_listener)
+        changed = mock.Mock()
+        filters = ReviewFilters(self.root, changed, textvariable=text)
+        text.set("kick")
+        reference = weakref.ref(filters)
+        filters.destroy()
+        del filters
+        gc.collect()
+        self.assertIsNone(reference())
+        text.set("bass")
+        self.root.update()
+        other_listener.assert_called()
+        changed.assert_not_called()
 
     def test_enter_and_keypad_enter_apply_filters_without_bubbling_or_waiting(self):
         def press(entry, key):

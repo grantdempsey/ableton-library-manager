@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from run_tests import MainThreadTestResult
 from unittest import mock
 
 
@@ -301,7 +302,9 @@ def main():
                                     yield test
                         suite = unittest.TestSuite(runtime_cases(suite))
                         print("Build compiler fixtures run from source, not against packaged dependency metadata.")
-                    result = unittest.TextTestRunner(verbosity=1).run(suite)
+                    result = unittest.TextTestRunner(
+                        verbosity=1, resultclass=MainThreadTestResult,
+                    ).run(suite)
         required = {
             "AbletonLibraryManager", "ableton_tags", "archive_import", "audio_duration", "sorter_engine", "tab_tags",
             "learned_words", "word_picker",

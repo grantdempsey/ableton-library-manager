@@ -45,7 +45,7 @@ jobs:
           Remove-Item Env:OneDrive, Env:OneDriveConsumer, Env:OneDriveCommercial -ErrorAction SilentlyContinue
           python -c "import tkinter; root = tkinter.Tk(); print('Tcl/Tk', root.tk.call('info', 'patchlevel')); root.destroy()"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -u -c "import faulthandler, unittest; faulthandler.dump_traceback_later(180, repeat=True); r = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover('tests')); raise SystemExit(not r.wasSuccessful())"
+          python -u tests\run_tests.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   packaged:

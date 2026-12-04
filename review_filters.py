@@ -134,7 +134,7 @@ class ReviewFilters(tk.Frame):
         self.message.pack(fill="x", pady=(2, 0))
         self.message.bind("<Configure>", lambda event: self.message.configure(wraplength=max(1, event.width)))
         self.length_check = None
-        self.text.trace_add("write", self._text_changed)
+        self._text_trace = self.text.trace_add("write", self._text_changed)
         self.bind("<Destroy>", self._destroy, add="+")
         self.update_idletasks()
         owner = self.winfo_toplevel()
@@ -269,9 +269,11 @@ class ReviewFilters(tk.Frame):
         return "break"
 
     def _destroy(self, event):
-        if event.widget is self and self._timer is not None:
-            self.after_cancel(self._timer)
-            self._timer = None
+        if event.widget is self:
+            self.text.trace_remove("write", self._text_trace)
+            if self._timer is not None:
+                self.after_cancel(self._timer)
+                self._timer = None
 
 
 class TreeReviewFilters(ReviewFilters):

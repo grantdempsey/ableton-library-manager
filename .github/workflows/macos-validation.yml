@@ -48,7 +48,7 @@ jobs:
         run: |
           export HOME="$(mktemp -d)"
           mkdir -p "$HOME/Music/Ableton/User Library"
-          python -u -c "import faulthandler, unittest; faulthandler.dump_traceback_later(180, repeat=True); result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.discover('tests')); raise SystemExit(not result.wasSuccessful())"
+          python -u tests/run_tests.py
       - name: Build native app
         run: |
           python -m pip install -r requirements-build.txt

@@ -168,6 +168,30 @@ also passed at `9fa8152`
 Current-revision native validation, including Intel, remains required before
 tagging.
 
+Source `9bfc90e` passed both complete macOS workflows
+([run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47303146110))
+and Windows Python 3.14 source acceptance. Windows Python 3.11 exited during
+a watchdog stack dump without a test summary; its earlier output also reported
+Tk variable destruction outside the main thread. Publication stayed blocked.
+
+Lifetime checks found that a destroyed shared filter retained its text-variable
+trace, keeping all five audio-check fixture interpreters alive even after
+collection. Destruction now removes only that filter's trace. A regression
+failed before the fix and verifies collection, cancellation of pending filtering,
+and continued use of a shared text variable afterward. All five interpreters
+are now released. The plain full-suite runner then exposed another fixture
+lifetime problem: later workers could collect finished GUI fixtures, blocking
+on Tk calls and delaying Serum test completion. Source and bundled acceptance
+now use the same test result class to collect finished fixtures on the main
+thread before starting the next case's workers. No assertions, cases, skips,
+timeouts, or production worker protections were relaxed.
+
+The corrected local full run completed **1,570 tests in 436.4 seconds**, with
+seven skips and no off-thread Tk deallocation warnings. Repeat source
+acceptance with `python tests/run_tests.py`, after isolating the user/app-data
+environment as described below. Fresh Windows and both macOS checks remain
+required for the corrected source before tagging.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
