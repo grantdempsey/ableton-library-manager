@@ -9,7 +9,6 @@ import tkinter as tk
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-import wave
 import zipfile
 
 import ableton_tags
@@ -138,12 +137,8 @@ class RecoverySafetyTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX mode bits require a native POSIX filesystem")
     def test_move_preserves_posix_read_permissions(self):
-        source = self.library / "kick.wav"
-        with wave.open(str(source), "wb") as stream:
-            stream.setnchannels(1)
-            stream.setsampwidth(2)
-            stream.setframerate(44100)
-            stream.writeframes(b"\0\0" * 4410)
+        source = self.library / "rack.adg"
+        source.write_bytes(b"preset")
         original = source.read_bytes()
         source.chmod(0o640)
         destination = self.root / "output"
@@ -158,7 +153,7 @@ class RecoverySafetyTests(unittest.TestCase):
         self.assertTrue(done.wait(5))
         sorter.worker_thread.join(5)
         self.assertEqual([], sorter.operation_errors)
-        output = next(destination.rglob("kick.wav"))
+        output = next(destination.rglob("rack.adg"))
         self.assertEqual(original, output.read_bytes())
         self.assertEqual(0o640, output.stat().st_mode & 0o777)
 

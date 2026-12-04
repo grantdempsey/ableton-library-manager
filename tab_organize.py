@@ -303,7 +303,7 @@ class OrganizeTab(ttk.Frame):
         canvas.bind("<Configure>", self._resize_workspace)
 
         heading = tk.Frame(content, bg=t["bg_dark"])
-        heading.pack(fill="x", padx=15, pady=15)
+        heading.pack(fill="x", padx=15, pady=8)
         header_lbl = ttk.Label(heading, text="Clean up an existing library", font=("Segoe UI", 12, "bold"))
         header_lbl.pack(side="left")
         self.organize_help_button = tk.Button(

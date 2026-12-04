@@ -36,10 +36,17 @@ The current candidate is **v2.2.0-rc.12**. Both Macs use Python 3.13/Tk 8.6;
 Windows packaging and upper-end source tests use the locally verified Python
 3.14.8 instead of a floating patch release. Review tables increase their
 minimum window height when native metrics or extra details would hide rows.
-The POSIX permission test now uses valid WAV data rather than an invalid
-audio fixture that correctly remains at its source. Native heading-click
+The POSIX permission test uses a preset so optional audio-model availability
+does not determine whether its permission-preservation transfer runs. Native heading-click
 tests allow geometry and press events to settle; cancellation fixtures allow
 slower runners to reach Stop. Assertions and platform publication gates remain.
+
+Pre-tag validation is tracked in draft [PR #1](https://github.com/grantdempsey/ableton-library-manager/pull/1).
+Its first macOS source runs still failed on Tk 8.6; switching runtimes did not
+resolve every native issue. In particular, selection tests must expose/map
+their widgets before sending virtual events, and popup-centering tests must
+keep their owners on the runner's display when asserting an unclamped center.
+The tag remains uncreated until current-revision validation passes.
 
 ## Historical rc.10 local release preparation — December 3, 2026
 

@@ -1579,6 +1579,7 @@ class FavoriteSuggestionTests(unittest.TestCase):
             ]
             dialog._update_groups()
             dialog._render()
+            root.update()
             dialog.tree.selection_set(loop)
             self.assertEqual(ready, button_state(dialog.alike_button))
             dialog.find_sounds_alike()
@@ -2026,6 +2027,7 @@ class FavoriteSuggestionTests(unittest.TestCase):
                 for path in (first, second)
             ]
             dialog._render()
+            root.update()
             dialog.tree.selection_set(first)
             root.update()
             self.assertEqual(first, dialog.waveform._path)
@@ -2083,6 +2085,7 @@ class FavoriteSuggestionTests(unittest.TestCase):
             dialog.results = [{"path": path, "filename": "cello.wav", "reason": "Clue",
                                "folder": self.root, "groups": []}]
             dialog._render()
+            root.update()
             dialog.tree.selection_set(path)
             root.update()
             preview = preview_type.return_value
@@ -2115,6 +2118,7 @@ class FavoriteSuggestionTests(unittest.TestCase):
             dialog.results = [{"path": path, "filename": os.path.basename(path), "reason": "Clue",
                                "folder": self.root, "groups": []} for path in paths]
             dialog._render()
+            root.update()
             dialog.tree.selection_set(paths[0])
             dialog.tree.focus(paths[0])
             dialog.tree.focus_force()
@@ -2622,6 +2626,7 @@ class FavoriteSuggestionTests(unittest.TestCase):
                 for path in (first, second)
             ]
             dialog._render()
+            root.update()
             dialog.tree.selection_set(first)
             root.update()
             self.assertEqual("[ ]", dialog.tree.set(second, "checked"))

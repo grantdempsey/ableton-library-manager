@@ -390,7 +390,9 @@ class AudioCategoryTests(unittest.TestCase):
     def test_organize_with_extended_source_preserves_legacy_review_migration(self):
         self.incoming = self.library
         path = self.audio("plain.wav", directory=self.library / "Samples" / "One-Shots" / "Other One-Shots")
-        self.by_path["\\\\?\\" + str(path)] = (self.vectors[0] + self.vectors[1]) / np.sqrt(2)
+        uncertain = (self.vectors[0] + self.vectors[1]) / np.sqrt(2)
+        self.by_path[str(path)] = uncertain
+        self.by_path["\\\\?\\" + str(path)] = uncertain
         trailing = Path("\\\\?\\" + str(self.library) + "\\Folder with space ")
         trailing.mkdir()
         marker = trailing / "marker.txt"

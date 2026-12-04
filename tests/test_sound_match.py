@@ -2645,6 +2645,7 @@ class ListeningWindowTests(SoundMatchFixture):
         selected = tree.get_children()[30]
         tree.selection_set(selected)
         chosen = window.paths[selected]
+        click_time = 1000
         for column in tree["columns"]:
             with self.subTest(column=column):
                 row = tree.get_children()[0]
@@ -2657,12 +2658,14 @@ class ListeningWindowTests(SoundMatchFixture):
                 for reverse in (False, True):
                     tree.yview_moveto(1)
                     tree.event_generate("<Motion>", x=x, y=y)
-                    tree.event_generate("<ButtonPress-1>", x=x, y=y)
+                    tree.event_generate("<ButtonPress-1>", x=x, y=y, time=click_time)
                     self.tk.update()
-                    tree.event_generate("<ButtonRelease-1>", x=x, y=y)
+                    tree.event_generate("<ButtonRelease-1>", x=x, y=y, time=click_time + 50)
+                    click_time += 1000
                     self.tk.update()
                     values = [tree.set(row, column) for row in tree.get_children()]
                     self.assertEqual(sorted(values, key=str.casefold, reverse=reverse), values)
+                    self.assertFalse(window.checked_paths)
                     self.assertEqual((selected,), tree.selection())
                     self.assertEqual([chosen], window.selected_paths())
                     self.assertTrue(tree.heading(column, "text").endswith("v" if reverse else "^"))
@@ -2676,9 +2679,12 @@ class ListeningWindowTests(SoundMatchFixture):
         x, _y, width, _height = tree.bbox(tree.get_children()[0], "#0")
         for direction in ("first", "last"):
             tree.event_generate("<Motion>", x=x + width // 2, y=8)
-            tree.event_generate("<ButtonPress-1>", x=x + width // 2, y=8)
+            tree.event_generate("<ButtonPress-1>", x=x + width // 2, y=8, time=click_time)
             self.tk.update()
-            tree.event_generate("<ButtonRelease-1>", x=x + width // 2, y=8)
+            tree.event_generate(
+                "<ButtonRelease-1>", x=x + width // 2, y=8, time=click_time + 50,
+            )
+            click_time += 1000
             self.tk.update()
             self.assertIn(f"marked sounds {direction}", window.status.get())
             self.assertEqual([chosen], window.selected_paths())

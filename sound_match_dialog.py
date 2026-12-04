@@ -1180,6 +1180,7 @@ class SuggestedMovesReview(tk.Toplevel):
                 tree.selection_set(first)
                 tree.focus(first)
                 tree.see(first)
+                show_details()
         append_batch()
         gui_theme.center_window(self, owner)
         if has_changes:
@@ -1402,6 +1403,8 @@ class ListeningWindow(_SoundTableWindow):
 
     def toggle_check(self, event):
         if self.running or self._move_preview_open:
+            return
+        if self.tree.identify_region(event.x, event.y) != "cell":
             return
         if self.tree.identify_column(event.x) != "#1":
             return

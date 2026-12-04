@@ -3431,7 +3431,9 @@ class FoundationUiTests(unittest.TestCase):
             ]
             self.assertTrue(any("stopped unexpectedly" in text for text in statuses), statuses)
             self.assertTrue(window.winfo_exists())
-            self.assertEqual((640, 400), (window.winfo_width(), window.winfo_height()))
+            self.assertEqual(640, window.winfo_width())
+            self.assertGreaterEqual(window.winfo_height(), 400)
+            self.assertGreaterEqual(tree.winfo_height(), 80)
             error_label = next(
                 w for w in widgets if w.winfo_class() == "Label" and w.cget("textvariable")
                 and "stopped unexpectedly" in root.getvar(str(w.cget("textvariable")))
@@ -4004,7 +4006,10 @@ class FoundationUiTests(unittest.TestCase):
         workflow.pack(fill="both", expand=True)
         workflow.show_mode("refine")
         panel = workflow.organize_panel
-        root.geometry("660x520+400+140")
+        root.geometry(
+            f"660x520+{max(0, (root.winfo_screenwidth() - 660) // 2)}"
+            f"+{max(0, (root.winfo_screenheight() - 520) // 2)}"
+        )
         root.update()
         with mock.patch.object(sorter_engine, "analyze_bloat_candidates") as analyze, \
                 mock.patch.object(sorter_engine, "list_indexed_assets") as enumerate_assets, \
@@ -6796,6 +6801,17 @@ class FoundationUiTests(unittest.TestCase):
         self.addCleanup(close_root)
         return root
 
+    def show_candidate_table(self, root):
+        tree = tab_matrix._candidate_tree
+        child = tree
+        while child.master is not None:
+            parent = child.master
+            if isinstance(parent, ttk.Notebook):
+                parent.select(child)
+            child = parent
+        root.update()
+        return tree
+
     def test_integrations_opens_existing_builder(self):
         root = self.create_root()
         tab = IntegrationsTab(root)
@@ -6836,7 +6852,7 @@ class FoundationUiTests(unittest.TestCase):
         self.assertGreaterEqual(tree.winfo_height(), 80)
         self.assertGreater(root.minsize()[1], 400)
         self.assertEqual(640, root.minsize()[0])
-        self.assertLessEqual(root.minsize()[1], root.winfo_screenheight() - 80)
+        self.assertLessEqual(root.minsize()[1], root.winfo_screenheight() - 60)
 
     def test_shared_polish_keeps_controls_visible_at_minimum_size(self):
         path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "AbletonLibraryManager.pyw")
@@ -6936,7 +6952,7 @@ class FoundationUiTests(unittest.TestCase):
         with mock.patch.object(sorter_engine, "LEARNED_RULE_CANDIDATES", [candidate]):
             tab_matrix.build(root, status)
             root.update()
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             row = tree.get_children()[0]
             self.assertEqual("live_manual", tree.set(row, "Source"))
             widgets = [root]
@@ -7033,7 +7049,7 @@ class FoundationUiTests(unittest.TestCase):
             pending.extend(widget.winfo_children())
         notebook = next(widget for widget in widgets if isinstance(widget, ttk.Notebook))
         notebook.select(1)
-        tree = tab_matrix._candidate_tree
+        tree = self.show_candidate_table(root)
         row = tree.get_children()[0]
         tree.selection_set(row)
         root.update()
@@ -7436,7 +7452,7 @@ class FoundationUiTests(unittest.TestCase):
             sorter_engine, "review_learning_candidates", side_effect=recheck
         ) as review, mock.patch.object(tab_matrix.messagebox, "showerror") as error:
             tab_matrix.build(root, status)
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             tree.selection_set(tree.get_children()[0])
             root.update()
             widgets = [root]
@@ -7499,7 +7515,7 @@ class FoundationUiTests(unittest.TestCase):
         with mock.patch.object(sorter_engine, "LEARNED_RULE_CANDIDATES", candidates), \
                 mock.patch.object(sorter_engine, "review_learning_candidates", side_effect=approve) as review:
             tab_matrix.build(root, status)
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             tree.selection_set(tree.get_children()[:2])
             root.update()
             widgets, buttons = [root], {}
@@ -7750,7 +7766,7 @@ class FoundationUiTests(unittest.TestCase):
                     notebook = widget
             self.assertNotIn("Review loop suggestions…", buttons)
             self.assertEqual("Folder layout", notebook.tab(0, "text").strip())
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             rows = tree.get_children()
             self.assertEqual(3, len(rows))
             self.assertEqual(["One-shot", "Loop", "Loop"], [tree.set(row, "Type") for row in rows])
@@ -7779,7 +7795,7 @@ class FoundationUiTests(unittest.TestCase):
                                   side_effect=ValueError("Loop evidence changed")) as loops, \
                 mock.patch.object(tab_matrix.messagebox, "showerror") as error:
             tab_matrix.build(root, status)
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             tree.selection_set(tree.get_children())
             root.update()
             pending, use = [root], None
@@ -7819,7 +7835,7 @@ class FoundationUiTests(unittest.TestCase):
                                   side_effect=stop) as remove, \
                 mock.patch.object(tab_matrix, "ask_confirm", side_effect=[False, True]):
             tab_matrix.build(root, status)
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             tree.selection_set(tree.get_children()[0])
             root.update()
             pending, buttons = [root], {}
@@ -8317,7 +8333,7 @@ class FoundationUiTests(unittest.TestCase):
                                      root.winfo_rooty() + root.winfo_height())
             use_all.invoke()
             review.assert_not_called()
-            tree = tab_matrix._candidate_tree
+            tree = self.show_candidate_table(root)
             tree.focus_force()
             tree.event_generate("<Control-a>")
             root.update()

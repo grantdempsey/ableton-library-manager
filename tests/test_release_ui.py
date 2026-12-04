@@ -139,7 +139,10 @@ class ReleaseUiTests(unittest.TestCase):
         )
         self.root.geometry("1020x700+240+160")
         owner = tk.Toplevel(self.root)
-        owner.geometry("360x240+700+500")
+        owner.geometry(
+            f"360x240+{self.root.winfo_screenwidth() // 2 - 180}"
+            f"+{self.root.winfo_screenheight() // 2 - 120}"
+        )
         owner.update()
         owner.grab_set()
         self.addCleanup(lambda: owner.winfo_exists() and owner.destroy())
@@ -200,7 +203,10 @@ class ReleaseUiTests(unittest.TestCase):
         self.root.geometry("900x540+240+160")
         self.root.update()
         child = tk.Toplevel(self.root)
-        child.geometry("360x240+700+500")
+        child.geometry(
+            f"360x240+{self.root.winfo_screenwidth() // 2 - 180}"
+            f"+{self.root.winfo_screenheight() // 2 - 120}"
+        )
         child.update()
         child.grab_set()
         self.addCleanup(lambda: child.winfo_exists() and child.destroy())

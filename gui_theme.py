@@ -386,7 +386,7 @@ def keep_table_visible(window, tree, minimum_height=80):
         minimum_width, current_minimum = window.minsize()
         needed = min(
             window.winfo_height() - tree.winfo_height() + minimum_height,
-            window.winfo_screenheight() - 80,
+            window.winfo_screenheight() - 60,
         )
         if needed > current_minimum:
             window.minsize(minimum_width, needed)
