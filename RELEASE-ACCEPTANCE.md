@@ -9,6 +9,17 @@ Unsigned/ad-hoc signatures do not establish trusted publisher identity.
 ## Current checkout and release gates
 
 The release-candidate version covered by this checklist is **v2.2.0-rc.12**.
+It was [published as an unsigned prerelease](https://github.com/grantdempsey/ableton-library-manager/releases/tag/v2.2.0-rc.12)
+from immutable source `ca7f17a657515b20b531fcf8b4e6c6bae9f1987f`.
+The [tagged workflow](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47325745502)
+passed all Windows and both macOS automated gates. The three public downloads
+also passed checksum, CRC, architecture and exact source-manifest verification.
+See [RELEASE-HANDOFF.md](RELEASE-HANDOFF.md) for the recorded hashes and remaining
+hands-on checks. This repository checklist records publication afterward;
+the downloadable checklist remains the unchanged tagged copy.
+
+### Dependency and preparation history
+
 The rc.10 publication attempt at source `9517ddf` failed dependency installation
 on Python 3.11 and Intel macOS, so it did not publish. rc.11 keeps the Python
 3.11 floor, uses compatible NumPy pins, and builds Intel macOS with Python

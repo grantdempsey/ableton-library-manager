@@ -635,14 +635,14 @@ reconciliation is not covered.
 
 ## Distribution status
 
-The next candidate, **v2.2.0-rc.12**, is being prepared for Windows x64, macOS
-Apple Silicon and macOS Intel. See [candidate release notes](RELEASE-NOTES.md)
-for changes and known limitations. It is not yet published.
-The published candidate remains **v2.2.0-rc.9**; its assets predate the current
-development work described above. Neither candidate claims signing,
-notarization or hands-on Live/Serum/XO acceptance.
+The published candidate is **v2.2.0-rc.12** for Windows x64, macOS Apple Silicon
+and macOS Intel. It is an unsigned prerelease for testing, not a trusted/signed
+stable distribution. Automated source, bundled-code, native fresh/upgrade and
+extracted-package checks passed for all three targets. See
+[candidate release notes](RELEASE-NOTES.md) for changes and known limitations;
+hands-on audio-device and Live/Serum/XO acceptance remain separate.
 
-Download the published [v2.2.0-rc.9 release](https://github.com/grantdempsey/ableton-library-manager/releases/tag/v2.2.0-rc.9)
+Download the published [v2.2.0-rc.12 release](https://github.com/grantdempsey/ableton-library-manager/releases/tag/v2.2.0-rc.12)
 for Windows x64, macOS Apple Silicon, or macOS Intel. Compare your archive with the
 release's `SHA256SUMS.txt`, then extract the complete ZIP before running.
 These are unsigned community builds: Windows binaries are not signed, and Mac
@@ -651,10 +651,12 @@ apps are not Developer ID signed or notarized. OS protections may block them.
 protections.** Record any block; the documented Python source workflow is an
 alternative when appropriate. Keep backups and start with disposable content.
 
-That published release predates the expanded candidate and current UI/XO changes.
-Do not use its historical test counts or macOS passes to certify the current
-source. Exact prior evidence is in [RELEASE-HISTORY.md](RELEASE-HISTORY.md);
-current limits and validation are in [RELEASE-HANDOFF.md](RELEASE-HANDOFF.md).
+The downloads come from the immutable release tag; later documentation or
+development changes do not replace those binaries. All three public archives
+were downloaded and checked against the published checksums, exact source
+identity and manifest. Prior evidence is in [RELEASE-HISTORY.md](RELEASE-HISTORY.md);
+release identity, validation and remaining limits are in
+[RELEASE-HANDOFF.md](RELEASE-HANDOFF.md).
 
 **Full tagging parity is not complete.** Library is an editable sound browser;
 the separate read-only Ableton catalog viewer and source switch have been removed.

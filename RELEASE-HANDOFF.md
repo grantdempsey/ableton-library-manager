@@ -2,7 +2,52 @@
 
 Updated December 4, 2026 (local audit).
 
-## Authorized publication and rc.12 preparation — December 3, 2026
+## Published unsigned prerelease — December 4, 2026
+
+[v2.2.0-rc.12 is published](https://github.com/grantdempsey/ableton-library-manager/releases/tag/v2.2.0-rc.12)
+for Windows x64, macOS Apple Silicon and macOS Intel. This is an unsigned
+testing prerelease, not a signed/notarized stable distribution.
+
+- Immutable tag commit: `ca7f17a657515b20b531fcf8b4e6c6bae9f1987f`.
+- Canonical source SHA-256:
+  `a8a264e7e51329df2640499ccc993fd9075a9bbe57141396c06125b051ce1aa9`
+  (57 source inputs).
+- Pre-tag [Windows](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47321467269)
+  and [both Mac](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47321467120)
+  workflows passed at that exact clean revision.
+- The [tagged publication run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47325745502)
+  passed all seven jobs: version identity, both Windows source runtimes,
+  both complete Mac workflows, Windows packaging and gated publication.
+  Source suites contain 1,570 cases with platform-specific skips; packaged
+  checks include native fresh/upgrade and extracted-archive acceptance.
+- Publication completed at **2026-12-04 11:55:45 UTC**. The public release has
+  exactly three platform ZIPs, `SHA256SUMS.txt` and `RELEASE-ACCEPTANCE.md`.
+  All five assets were downloaded. Every ZIP passed its published SHA-256,
+  full CRC check, binary architecture and embedded version/revision/clean-state
+  checks. All three embedded source manifests exactly match the canonical
+  committed source; the acceptance asset matches the tagged file.
+
+Verified archive SHA-256 values:
+
+| Platform | SHA-256 |
+| --- | --- |
+| Windows x64 | `95f8be7ed3a697b9ea8080bad77abad2f562089f5ff12015a5a4da579f2230db` |
+| macOS Apple Silicon | `054b21f6255fd7c9f160613d5dd5a2953460ad2e4156095160c59b6d02fb5a96` |
+| macOS Intel | `123caf4176c7632428dce4de237745d69875972bfa3c45e856d26e87f4b97112` |
+
+Post-publication documentation commits do not change this tag or its assets.
+In particular, updating the README's distribution status changes the checkout's
+source hash; it must not be mistaken for the immutable release identity above.
+Draft PR #1 remains unmerged. Earlier failed tags were not moved or published.
+
+Remaining hands-on limits are unchanged: normal OS trust/quarantine behavior,
+extended playback and audio-device changes, secondary-monitor/native window
+behavior, and acceptance inside Live, Serum and XO. Playback process isolation
+contains the observed Windows failure path but does not prove its original
+device-dependent native cause is fixed. Keep backups, start with disposable
+content, and do not bypass OS protections.
+
+## Historical authorization and rc.12 preparation — December 3–4, 2026
 
 The user approved committing, pushing, tagging and publishing the unsigned
 prerelease after Windows and both macOS checks pass. The local test
