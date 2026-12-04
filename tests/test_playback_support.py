@@ -637,9 +637,9 @@ class IsolatedPlaybackTests(unittest.TestCase):
             autoplay = AutoPlaySelection(preview)
             autoplay.update((self.path,), True)
             previous = preview._stream_player
-            self.wait(previous.ready)
             moved = self.path + ".renamed.wav"
             for index in range(8):
+                self.wait(previous.ready)
                 if index % 2:
                     preview.seek(self.path, index / 10)
                 else:
@@ -656,6 +656,40 @@ class IsolatedPlaybackTests(unittest.TestCase):
             self.assertIsNone(previous._process)
             os.rename(self.path, moved)
             self.assertTrue(os.path.isfile(moved))
+            self.assertFalse(preview.has_active_process)
+
+    def test_slow_helper_reaping_blocks_replacement_until_cleanup_finishes(self):
+        release = threading.Event()
+        watching = threading.Event()
+        watch = _IsolatedAudio._watch
+
+        def delayed_watch(player, connection):
+            watching.set()
+            if not release.wait(10):
+                raise RuntimeError("The test did not release helper cleanup.")
+            watch(player, connection)
+
+        preview = AudioPreview()
+        self.addCleanup(preview.stop)
+        self.addCleanup(release.set)
+        with mock.patch("audio_preview._preview_worker", _hold_preview_worker), \
+                mock.patch("audio_preview._isolate_windows_audio", return_value=True), \
+                mock.patch.object(_IsolatedAudio, "_watch", delayed_watch):
+            preview.play(self.path, allow_default_player=False)
+            player = preview._stream_player
+            try:
+                self.wait(watching)
+                with self.assertRaisesRegex(OSError, "Playback is still stopping"):
+                    preview.play(self.path, allow_default_player=False)
+                self.assertIs(player, preview._stream_player)
+                self.assertTrue(player.cancel.is_set())
+                self.assertFalse(player.done.is_set())
+                self.assertTrue(preview.has_active_process)
+            finally:
+                release.set()
+                self.wait(player.done)
+            self.assertIsNone(player._process)
+            preview.stop()
             self.assertFalse(preview.has_active_process)
 
     def test_clean_exit_without_completion_is_an_error(self):

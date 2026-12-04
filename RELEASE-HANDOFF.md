@@ -86,6 +86,14 @@ of sorting. Heading double-clicks now invoke the existing heading sort command
 explicitly. The regression continues to require ascending/descending
 sorts, unchanged selections/checks, and no playback from heading clicks.
 
+The `fe1bd42` Apple Silicon source run passed its UI checks, but the playback
+stress fixture again hit the explicitly supported bounded-stop error while
+cancelling a helper still starting. Active-playback switching now waits for
+each helper's ready signal. A separate deterministic delayed-reaping case
+requires the stopping error, retained ownership, no replacement helper, and
+confirmed process cleanup before playback can be considered stopped. No
+production playback timeout, protection, or error reporting was relaxed.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
