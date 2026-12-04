@@ -8,7 +8,7 @@ Unsigned/ad-hoc signatures do not establish trusted publisher identity.
 
 ## Current checkout and release gates
 
-The prepared release version is **v2.2.0-rc.12**, not yet published.
+The release-candidate version covered by this checklist is **v2.2.0-rc.12**.
 The rc.10 publication attempt at source `9517ddf` failed dependency installation
 on Python 3.11 and Intel macOS, so it did not publish. rc.11 keeps the Python
 3.11 floor, uses compatible NumPy pins, and builds Intel macOS with Python
