@@ -192,6 +192,16 @@ acceptance with `python tests/run_tests.py`, after isolating the user/app-data
 environment as described below. Fresh Windows and both macOS checks remain
 required for the corrected source before tagging.
 
+Source `36ddfe9` passed both Windows source runtimes and all bundled/native/
+extracted-package checks
+([run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47309093732)).
+Both Macs passed source acceptance and built their apps, but their `runpy`
+verifier entry did not put the tests directory on the import path before
+loading the shared result class. That import now follows the verifier's
+existing path setup. The exact `runpy` entry and shared runner passed a
+focused check against the older disposable extracted Windows package; that
+entry-point check does not certify the current candidate's binaries.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence

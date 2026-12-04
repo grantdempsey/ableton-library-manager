@@ -14,7 +14,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from run_tests import MainThreadTestResult
 from unittest import mock
 
 
@@ -138,6 +137,7 @@ def main():
     sys.path.insert(0, str(root))
     sys.path.insert(0, str(root / "tests"))
     sys.path.insert(0, str(internal))
+    from run_tests import MainThreadTestResult
     import sound_match
     if not sound_match.verify_model_file(model):
         raise RuntimeError("Bundled audio analysis model is damaged or incomplete")
