@@ -1473,6 +1473,7 @@ class FoundationUiTests(unittest.TestCase):
         workflow = AddOrganizeTab(root)
         workflow.pack(fill="both", expand=True)
         workflow.show_mode("refine")
+        root.update()
         panel = workflow.organize_panel
         previous = ({"path": "earlier.wav", "size": 1, "modified_ns": 2},)
         panel._bloat_review_candidates = previous
@@ -1492,6 +1493,7 @@ class FoundationUiTests(unittest.TestCase):
             panel.open_folder_review()
             self.assertTrue(started.wait(5))
             root.update()
+            self.assertEqual("normal", str(workflow.refine_stop_button.cget("state")), str(error.call_args))
             workflow.refine_stop_button.invoke()
             deadline = time.monotonic() + 5
             while panel._folder_review_queue is not None and time.monotonic() < deadline:
@@ -1499,8 +1501,8 @@ class FoundationUiTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertIsNone(panel._folder_review_queue)
             self.assertIs(previous, panel._bloat_review_candidates)
-            self.assertIn("stopped", panel.bloat_status_var.get())
             error.assert_not_called()
+            self.assertIn("stopped", panel.bloat_status_var.get())
             collect.side_effect = PermissionError("Folder unavailable")
             panel.open_folder_review()
             deadline = time.monotonic() + 5
@@ -6241,7 +6243,11 @@ class FoundationUiTests(unittest.TestCase):
         panel._bloat_report_queue = queue.Queue()
         panel._bloat_report_scope = "duplicates"
         panel._bloat_report_queue.put(("result", report, None))
-        with mock.patch("tab_organize.AudioPreview"):
+        with (
+            mock.patch("tab_organize.AudioPreview"),
+            mock.patch.object(tk.Toplevel, "winfo_screenheight", return_value=720),
+            mock.patch.object(tk.Toplevel, "winfo_screenwidth", return_value=1024),
+        ):
             panel._finish_bloat_report()
             window = next(w for w in panel.winfo_children() if isinstance(w, tk.Toplevel))
             window.geometry("640x400")
@@ -6256,7 +6262,15 @@ class FoundationUiTests(unittest.TestCase):
                     group = widget
             self.assertIn("Near duplicates", " ".join(group.cget("values")))
             self.assertIn("Exact duplicates", " ".join(group.cget("values")))
-            self.assertGreater(tree.winfo_height(), 30)
+            deadline = time.monotonic() + 5
+            while tree.winfo_height() < 80 and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            self.assertGreaterEqual(
+                tree.winfo_height(), 80,
+                f"window={window.geometry()}, minimum={window.minsize()}, "
+                f"requested={window.winfo_reqwidth()}x{window.winfo_reqheight()}",
+            )
             rows = tuple(item for group_id in tree.get_children() for item in tree.get_children(group_id))
             self.assertEqual({os.path.basename(path) for path in paths}, {
                 tree.set(item, "filename") for item in rows

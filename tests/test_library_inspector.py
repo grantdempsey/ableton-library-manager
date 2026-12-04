@@ -45,6 +45,11 @@ class LibraryInspectorTests(unittest.TestCase):
         self.tab = TagsTab(self.root)
         self.tab.pack(fill="both", expand=True)
         self.root.update()
+        deadline = time.monotonic() + 5
+        while self.tab._sidebar_loading and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.assertFalse(self.tab._sidebar_loading, "Initial sidebar loading did not finish.")
         if self.tab._metadata_after_id is not None:
             self.tab.after_cancel(self.tab._metadata_after_id)
             self.tab._metadata_after_id = None
@@ -69,9 +74,16 @@ class LibraryInspectorTests(unittest.TestCase):
         self.root.update()
 
     def close_root(self):
+        jobs = getattr(self.root, "_background_jobs", ())
+        for _worker, cancel in jobs:
+            if cancel is not None:
+                cancel()
         for callback in self.root.tk.splitlist(self.root.tk.call("after", "info")):
             self.root.tk.call("after", "cancel", callback)
         self.root.destroy()
+        for worker, _cancel in jobs:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), "Background work did not stop.")
         gc.collect()
 
     def select(self, paths):

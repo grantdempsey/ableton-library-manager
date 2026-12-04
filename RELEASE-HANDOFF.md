@@ -1,6 +1,6 @@
 # Current release handoff
 
-Updated December 3, 2026 (local audit).
+Updated December 4, 2026 (local audit).
 
 ## Authorized publication and rc.12 preparation — December 3, 2026
 
@@ -108,9 +108,29 @@ regression reproduced a waveform worker retaining its destroyed Tk preview.
 The worker now captures a plain seeking flag instead of the preview, allowing
 the UI object to be collected on the main thread while decoding is still
 running. All 21 focused waveform/build checks passed locally (one Windows
-symlink-privilege skip; real symlinks are covered on macOS). The full suite and
-current platform checks remain required; this is not proof of the original
+symlink-privilege skip; real symlinks are covered on macOS). Current platform
+checks remain required; this is not proof of the original
 device-dependent playback crash's exact cause.
+
+Source `1a4a895` passed all 1,569 local tests in 343.4 seconds (seven skips),
+without the preceding interpreter-finalization warning. The prior Intel run
+also failed the folder-review cancellation fixture after its 30-second
+worker wait. Its follow-up settles the initial workspace before starting
+held work and explicitly requires an enabled Stop button; cancellation,
+preserved-result, and error assertions remain intact.
+
+Both Macs completed source, bundled, native fresh/upgrade, and extracted-archive
+acceptance at `1a4a895`
+([run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47292754539)).
+Both Windows runtimes completed the suite without the preceding process abort,
+but reported a 25-pixel duplicate table immediately after resizing; Python 3.14
+also caught a fixture-directory deletion racing a performance-log writer.
+The duplicate regression now waits for native resize events to settle, requires
+80 pixels rather than 30, and constrains its display to 1024 by 720 at 2x scaling.
+The inspector fixture waits for initial sidebar work and joins owned jobs before
+removing its files; no filesystem errors are ignored. All 133 focused inspector,
+cancellation, and short-screen checks passed locally. Current-revision Windows
+and macOS validation is still required before creating the tag.
 
 ## Historical rc.10 local release preparation — December 3, 2026
 
