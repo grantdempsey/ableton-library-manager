@@ -1,10 +1,14 @@
 import json
+import hashlib
+import importlib.machinery
+import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
 import build_app
+import sound_match
 import build_info
 
 
@@ -13,7 +17,8 @@ class BuildInfoTests(unittest.TestCase):
         fixture = tempfile.TemporaryDirectory(prefix="identity-test-", dir=Path(__file__).parent)
         self.addCleanup(fixture.cleanup)
         self.root = Path(fixture.name)
-        for name in ("README.md", "requirements-build.txt", "app.py"):
+        for name in ("README.md", "USER-GUIDE.md", "requirements-audio.txt", "requirements-build.txt",
+                     "app.py", "audio_category_references.json"):
             (self.root / name).write_text(name, encoding="utf-8")
 
     def test_hash_captures_source_bytes_and_filenames(self):
@@ -30,7 +35,11 @@ class BuildInfoTests(unittest.TestCase):
         self.assertEqual("packaged", data["kind"])
         for key in ("built_at_utc", "python", "platform"):
             self.assertTrue(data[key])
-        self.assertEqual({"app.py", "README.md", "requirements-build.txt"}, set(data["source_manifest"]))
+        self.assertEqual(
+            {"app.py", "README.md", "USER-GUIDE.md", "requirements-audio.txt", "requirements-build.txt",
+             "audio_category_references.json"},
+            set(data["source_manifest"]),
+        )
         self.assertIn("untracked", data["git_dirty_scope"])
 
     def test_source_run_is_identified_as_development(self):
@@ -63,25 +72,111 @@ class BuildInfoTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 build_info.metadata()
 
+    def test_application_reports_missing_or_invalid_packaged_identity(self):
+        app_path = Path(__file__).resolve().parent.parent / "AbletonLibraryManager.pyw"
+        loader = importlib.machinery.SourceFileLoader("build_identity_app", str(app_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        with mock.patch.object(build_info.sys, "frozen", True, create=True), \
+                mock.patch.object(build_info.sys, "_MEIPASS", str(self.root), create=True):
+            with self.assertLogs("build_identity_app", level="ERROR") as logs:
+                self.assertEqual("Build identity unavailable", module.ProductionStudioManagerApp._display_version())
+                (self.root / "build_info.json").write_text("{}", encoding="utf-8")
+                self.assertEqual("Build identity unavailable", module.ProductionStudioManagerApp._display_version())
+            self.assertEqual(2, len(logs.records))
+        with mock.patch.object(build_info, "display_version", side_effect=RuntimeError("unexpected")):
+            with self.assertRaisesRegex(RuntimeError, "unexpected"):
+                module.ProductionStudioManagerApp._display_version()
+
     def test_build_marks_candidate_and_embeds_identity_without_compiling(self):
         identity = {"source_sha256": "a" * 64}
+        model = self.root / "audio.int8.onnx"
+        model.write_bytes(b"test model")
         with mock.patch.object(build_app, "__file__", str(self.root / "build_app.py")), \
              mock.patch.object(build_info, "create_metadata", return_value=identity), \
              mock.patch.object(build_info, "source_hash", return_value=identity["source_sha256"]), \
+             mock.patch.object(sound_match, "MODEL_SIZE", model.stat().st_size), \
+             mock.patch.object(sound_match, "MODEL_SHA256", hashlib.sha256(model.read_bytes()).hexdigest()), \
+             mock.patch.object(sound_match, "downloaded_model_path", return_value=str(model)), \
+             mock.patch.object(sound_match, "model_path", return_value=str(model)), \
+             mock.patch.object(sound_match, "model_ready", return_value=True), \
+             mock.patch.object(sound_match, "download_model") as download, \
              mock.patch.object(build_app.subprocess, "Popen") as compiler:
             compiler.return_value.pid = 123456
             compiler.return_value.wait.return_value = 0
             candidate = build_app.run_production_compiler_pipeline()
+        download.assert_not_called()
         marker = json.loads((candidate / ".alm-candidate.json").read_text())
         self.assertEqual("complete", marker["state"])
         self.assertEqual(identity, json.loads((candidate / "build_info.json").read_text()))
         command = compiler.call_args.args[0]
         self.assertIn(f"{candidate / 'build_info.json'}{build_app.os.pathsep}.", command)
+        self.assertIn(f"{self.root / 'USER-GUIDE.md'}{build_app.os.pathsep}.", command)
+        self.assertIn("soundfile", command)
+        self.assertIn("_soundfile_data", command)
+        self.assertIn("sounddevice", command)
+        self.assertIn("--additional-hooks-dir", command)
+        self.assertIn("onnxruntime", command)
+        license_args = [
+            command[index + 1]
+            for index, value in enumerate(command[:-1])
+            if value == "--add-data" and "licenses" in command[index + 1]
+        ]
+        self.assertIn(f"{model}{build_app.os.pathsep}{sound_match.MODEL_BUNDLE_FOLDER}", command)
+        self.assertIn("licenses/clap-model", [value.split(build_app.os.pathsep, 1)[1] for value in license_args])
+        audio_license_args = [
+            value for value in license_args
+            if not value.endswith(("onnxruntime", "clap-model", "sounddevice", "portaudio"))
+        ]
+        listening_license_args = [value for value in license_args if value.endswith("licenses/onnxruntime")]
+        self.assertEqual(2, len([
+            value for value in license_args if value.endswith(("licenses/sounddevice", "licenses/portaudio"))
+        ]))
+        self.assertEqual(3, len(audio_license_args))
+        self.assertEqual(
+            {"COPYING", "LICENSE", "license_notes.md"},
+            {Path(value.split(build_app.os.pathsep, 1)[0]).name
+             for value in audio_license_args},
+        )
+        self.assertEqual(
+            {"LICENSE", "ThirdPartyNotices.txt"},
+            {Path(value.split(build_app.os.pathsep, 1)[0]).name
+             for value in listening_license_args},
+        )
+
+    def test_build_rejects_same_size_corrupt_model_before_compiling(self):
+        model = self.root / "audio.int8.onnx"
+        model.write_bytes(b"evil")
+        with mock.patch.object(build_app, "__file__", str(self.root / "build_app.py")), \
+             mock.patch.object(build_info, "create_metadata", return_value={"source_sha256": "a" * 64}), \
+             mock.patch.object(build_info, "source_hash", return_value="a" * 64), \
+             mock.patch.object(sound_match, "MODEL_SIZE", 4), \
+             mock.patch.object(sound_match, "MODEL_SHA256", hashlib.sha256(b"good").hexdigest()), \
+             mock.patch.object(sound_match, "downloaded_model_path", return_value=str(model)), \
+             mock.patch.object(sound_match, "model_path", return_value=str(model)), \
+             mock.patch.object(sound_match, "model_ready", return_value=True), \
+             mock.patch.object(sound_match, "download_model") as download, \
+             mock.patch.object(build_app.subprocess, "Popen") as compiler:
+            compiler.return_value.pid = 123456
+            compiler.return_value.wait.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "audio analysis model.*damaged"):
+                build_app.run_production_compiler_pipeline()
+        download.assert_not_called()
+        compiler.assert_not_called()
+        self.assertEqual(b"evil", model.read_bytes())
 
     def test_changed_source_marks_build_failed(self):
+        model = self.root / "audio.int8.onnx"
+        model.write_bytes(b"test model")
         with mock.patch.object(build_app, "__file__", str(self.root / "build_app.py")), \
              mock.patch.object(build_info, "create_metadata", return_value={"source_sha256": "before"}), \
              mock.patch.object(build_info, "source_hash", return_value="after"), \
+             mock.patch.object(sound_match, "MODEL_SIZE", model.stat().st_size), \
+             mock.patch.object(sound_match, "MODEL_SHA256", hashlib.sha256(model.read_bytes()).hexdigest()), \
+             mock.patch.object(sound_match, "downloaded_model_path", return_value=str(model)), \
+             mock.patch.object(sound_match, "model_path", return_value=str(model)), \
+             mock.patch.object(sound_match, "model_ready", return_value=True), \
              mock.patch.object(build_app.subprocess, "Popen") as compiler:
             compiler.return_value.pid = 123456
             compiler.return_value.wait.return_value = 0

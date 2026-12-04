@@ -1,80 +1,29 @@
-import json
 import os
-import platform
 import queue
-import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import datetime
 import tkinter as tk
 from tkinter import ttk, filedialog
-from tab_matrix import messagebox, ask_confirm, ask_fields, show_notice
+from tab_matrix import messagebox, ask_confirm, show_notice
 
 import gui_theme
 import sorter_engine
 import ableton_tags
-import tag_evidence
 import live_catalog
 from live_tag_batch import LiveTagBatchDialog
 import live_tag_sync
 import performance_log
+from job_progress import undo_hint
+import sound_match
+import sound_match_dialog
+
+from audio_preview import AudioPreview, AutoPlaySelection, autoplay_error_message
+from audio_duration import DurationCheck, format_duration
+from waveform_preview import OriginalSoundPreview, WaveformPreview
 
 
-SUPPORTED_AUDIO_EXTENSIONS = {
-    ".wav", ".aif", ".aiff", ".mp3", ".flac", ".ogg", ".oga", ".m4a",
-    ".aac", ".wma", ".opus", ".caf", ".au", ".snd", ".mid", ".midi"
-}
-
-MAX_WAVEFORM_BYTES = 60 * 1024 * 1024
 NO_TAGS_LABEL = "None"
-
-
-def _wav_peaks(path, buckets):
-    """Returns [(low, high)] per bucket scaled to -1..1, or [] if the WAV can't be read."""
-    import array
-    import wave
-    try:
-        if os.path.getsize(path) > MAX_WAVEFORM_BYTES:
-            return []
-        with wave.open(path, "rb") as handle:
-            channels = handle.getnchannels()
-            width = handle.getsampwidth()
-            data = handle.readframes(handle.getnframes())
-    except (OSError, EOFError, wave.Error):
-        return []
-    if width == 2:
-        samples = array.array("h")
-        samples.frombytes(data[: len(data) - len(data) % 2])
-        scale = 32768.0
-    elif width == 3:
-        count = len(data) // 3
-        high = bytearray(count * 2)
-        high[0::2] = data[1:count * 3:3]
-        high[1::2] = data[2:count * 3:3]
-        samples = array.array("h")
-        samples.frombytes(bytes(high))
-        scale = 32768.0
-    elif width == 1:
-        samples = array.array("b", (b - 128 for b in data))
-        scale = 128.0
-    else:
-        return []
-    if sys.byteorder == "big" and width in (2, 3):
-        samples.byteswap()
-    samples = samples[::channels] if channels > 1 else samples
-    total = len(samples)
-    if total == 0:
-        return []
-    buckets = min(buckets, total)
-    peaks = []
-    for index in range(buckets):
-        chunk = samples[index * total // buckets:(index + 1) * total // buckets]
-        if not chunk:
-            continue
-        peaks.append((min(chunk) / scale, max(chunk) / scale))
-    return peaks
 
 
 class TagsTab(ttk.Frame):
@@ -92,6 +41,9 @@ class TagsTab(ttk.Frame):
         self._tag_browser_rows = []
         self._tag_browser_after_id = None
         self._live_refresh_queue = None
+        self._catalog_queue = None
+        self._catalog_cancel = None
+        self._catalog_freshness = "Live catalog: not checked this session."
         self._live_batch_dialog = None
         self._live_vocabulary = ()
         self._live_vocabulary_database = None
@@ -103,7 +55,9 @@ class TagsTab(ttk.Frame):
         self._tag_suggestions_revision = 0
         self.tag_suggestions_status = tk.StringVar(value="")
         self.monitor_live_var = tk.BooleanVar(value=True)
-        self.freshness_var = tk.StringVar(value="Live metadata: not checked this session. Audio discovery requires Rescan.")
+        self.freshness_var = tk.StringVar(
+            value="Live tags have not been checked this session. Use Rescan library to find new or removed sounds."
+        )
         self._metadata_baseline = None
         self._metadata_candidate = None
         self._metadata_root = None
@@ -112,13 +66,12 @@ class TagsTab(ttk.Frame):
         self._last_metadata_sync = None
         self._last_full_scan = None
         self.favorites_only = False
-        self.autoplay_var = tk.BooleanVar(value=False)
-        self._waveform_generation = 0
         self.active_tag_filter = ""
         self._updating_browser_filters = False
-        self._filter_refresh_after_id = None
         self._page_size = 250
         self._page_index = 0
+        self._sort_column = "filename"
+        self._sort_reverse = False
         self.selected_asset_var = tk.StringVar(value="No sound selected")
         self.selected_tags_var = tk.StringVar(value="")
         self.selection_count_var = tk.StringVar(value="No sounds selected")
@@ -128,12 +81,24 @@ class TagsTab(ttk.Frame):
         self._selection_scope = None
         self._selection_revision = 0
         self._select_all_queue = None
-        self._audio_process = None
-        self._audio_path = None
+        self._related_example = None
+        self._listening_window = None
+        self._related_query = ""
+        self._related_tags = ()
+        self._related_library_root = None
+        self._related_epoch = 0
+        self._related_page_data = None
+        self._related_page_job = None
+        self._related_job_key = None
+        self._related_pending = None
+        self._audio_preview = AudioPreview(self, on_status=self._set_status)
+        self._auto_play = AutoPlaySelection(self._audio_preview)
         self.bind("<Unmap>", lambda e: self.stop_sound() if e.widget is self else None)
         self._refresh_running = False
         self._active_collection = "All sounds"
         self._cached_tags = []
+        self._discovery_cache = None
+        self._discovery_revision = 0
         self._cached_tag_scope = None
         self._rendered_tag_scope = None
         self._cached_total_count = 0
@@ -147,11 +112,12 @@ class TagsTab(ttk.Frame):
         self._tag_selection_generation = 0
         self._tag_render_after_id = None
         self._has_loaded = False
-        self._saved_collections = []
         self._build_ui()
         self._library_work_results = queue.Queue()
         self._library_work_after_id = self.after(30, self._finish_library_work)
         self._selection_summary_queue = None
+        self._bloat_cleanup_queue = None
+        self._quarantine_pending = False
         self._metadata_after_id = self.after(5000, self._poll_live_metadata)
 
     def ensure_loaded(self):
@@ -160,6 +126,8 @@ class TagsTab(ttk.Frame):
             self._has_loaded = True
             self._render_results(load_sidebar=False)
             self._request_sidebar_load(gui_theme.USER_LIBRARY_PATH)
+            self._check_durations()
+            self._refresh_live_catalog(automatic=True)
 
     def _build_ui(self):
         theme = gui_theme.THEME
@@ -169,15 +137,22 @@ class TagsTab(ttk.Frame):
             header, text="Library", font=("Segoe UI", 12, "bold"),
             bg=theme["bg_dark"], fg=theme["fg_light"]
         ).pack(side="left")
+        self.library_help_button = tk.Button(
+            header, text="Library help…", command=self.show_library_help,
+            bg=theme["btn_secondary"], fg=theme["fg_light"], bd=0, padx=8,
+            takefocus=True, activebackground=theme["btn_secondary_hover"],
+            activeforeground=theme["fg_light"],
+        )
+        self.library_help_button.pack(side="right")
         tk.Label(
-            header, text="Find sounds, curate shared Live tags, and review your selection.",
+            header, text="Right-click a sound for actions.",
             font=("Segoe UI", 9), bg=theme["bg_dark"], fg=theme["fg_muted"]
-        ).pack(side="right")
+        ).pack(side="right", padx=12)
         self._editable_content = ttk.Frame(self)
         self._editable_content.pack(fill="both", expand=True)
         search_controls = tk.Frame(self._editable_content, bg=theme["bg_dark"])
         search_controls.configure(
-            bg=theme["bg_panel"], bd=1, relief="solid",
+            bg=theme["bg_panel"], bd=0, highlightthickness=1, relief="flat",
             highlightbackground=theme["border"], highlightcolor=theme["border"]
         )
         search_controls.pack(fill="x", padx=15, pady=(8, 6), ipady=3)
@@ -185,7 +160,7 @@ class TagsTab(ttk.Frame):
         self.search_entry = tk.Entry(
             search_controls, textvariable=self.search_var, width=26,
             bg=theme["bg_field"], fg=theme["fg_light"],
-            relief="solid", bd=1,
+            highlightbackground=theme["border"], highlightcolor=theme["tag_enabled"], relief="flat", bd=0, highlightthickness=1,
             insertbackground=theme["fg_light"]
         )
         self.search_entry.pack(side="left", padx=6, fill="x", expand=True, ipady=2)
@@ -210,7 +185,7 @@ class TagsTab(ttk.Frame):
         )
         self.total_label.pack(side="left")
         self.inspector_toggle = tk.Checkbutton(
-            view_controls, text="Show selection details (right)", variable=self.inspector_visible_var,
+            view_controls, text="Show details panel", variable=self.inspector_visible_var,
             command=self._toggle_inspector, bg=theme["bg_dark"],
             fg=theme["fg_light"], selectcolor=theme["bg_field"],
             activebackground=theme["bg_dark"], activeforeground=theme["fg_light"]
@@ -218,28 +193,130 @@ class TagsTab(ttk.Frame):
         self.inspector_toggle.pack(side="right", padx=12)
         self.filter_chips = tk.Frame(self._editable_content, bg=theme["bg_dark"])
         self.filter_chips.pack(fill="x", padx=15, pady=(0, 4))
+        self.related_bar = tk.Frame(self._editable_content, bg=theme["bg_panel"])
+        self.related_text = tk.StringVar(value="")
+        self.related_close = tk.Button(
+            self.related_bar, text="Clear related", command=self._clear_related,
+            bg=theme["btn_secondary"], fg=theme["fg_light"],
+            activebackground=theme["btn_secondary_hover"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"], bd=1,
+        )
+        self.related_close.pack(side="right", padx=4)
+        self.related_progress = ttk.Progressbar(
+            self.related_bar, mode="indeterminate",
+            style=gui_theme.green_progress_style(self.related_bar), length=70,
+        )
+        self.related_label = tk.Label(
+            self.related_bar, textvariable=self.related_text, bg=theme["bg_panel"],
+            fg=theme["fg_light"], anchor="w", justify="left", wraplength=600,
+        )
+        self.related_label.pack(side="left", fill="x", expand=True, padx=6, pady=4)
+        self.related_label.bind(
+            "<Configure>",
+            lambda event: self.related_label.configure(wraplength=max(100, event.width - 4)),
+        )
+        self.related_comparison = tk.Frame(self._editable_content, bg=theme["bg_dark"])
+        self.related_original = OriginalSoundPreview(
+            self.related_comparison, on_play=self._play_related_original,
+            on_seek=self._seek_related_original,
+        )
+        self.related_original.pack(fill="x")
+        related_selected = tk.Frame(self.related_comparison, bg=theme["bg_dark"])
+        related_selected.pack(fill="x", pady=(3, 0))
+        related_selected_header = tk.Frame(related_selected, bg=theme["bg_dark"])
+        related_selected_header.pack(fill="x")
+        tk.Label(
+            related_selected_header, text="Selected sound", anchor="w",
+            bg=theme["bg_dark"], fg=theme["fg_light"], font=("Segoe UI", 9),
+        ).pack(side="left", fill="x", expand=True)
+        self.related_play_selected = tk.Button(
+            related_selected_header, text="Play sound", command=self.play_selected_sound,
+            bg=theme["btn_secondary"], fg=theme["fg_light"],
+            activebackground=theme["btn_secondary_hover"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"], bd=0, padx=10, font=("Segoe UI", 9, "bold"),
+        )
+        self.related_play_selected.pack(side="right", padx=(6, 0))
+        self.related_waveform = WaveformPreview(related_selected, on_seek=self._seek_waveform)
+        self.related_waveform.canvas.pack(fill="x")
         freshness = tk.Frame(self._editable_content, bg=theme["bg_dark"])
         freshness.pack(side="bottom", fill="x", padx=15, pady=(0, 6))
+        freshness_controls = tk.Frame(freshness, bg=theme["bg_dark"])
+        freshness_controls.pack(fill="x")
         self.rescan_button = tk.Button(
-            freshness, text="Rescan library", command=self.rescan_library,
+            freshness_controls, text="Rescan library", command=self.rescan_library,
             bg=theme["btn_secondary"], fg=theme["fg_light"],
             activebackground=theme["btn_secondary_hover"],
             activeforeground=theme["fg_light"], bd=1,
         )
         self.rescan_button.pack(side="right", padx=(8, 0))
+        self.catalog_button = tk.Button(
+            freshness_controls, text="Reload tags from Live", command=self._refresh_live_catalog,
+            bg=theme["btn_secondary"], fg=theme["fg_light"], bd=1,
+            activebackground=theme["btn_secondary_hover"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"],
+        )
+        self.catalog_button.pack(side="right", padx=(8, 0))
         self.monitor_live_check = tk.Checkbutton(
-            freshness, text="Auto-refresh Live tags", variable=self.monitor_live_var,
+            freshness_controls, text="Auto-check saved tag edits", variable=self.monitor_live_var,
             command=self._monitor_toggled, bg=theme["bg_dark"], fg=theme["fg_light"],
             selectcolor=theme["bg_field"], activebackground=theme["bg_dark"],
             activeforeground=theme["fg_light"]
         )
         self.monitor_live_check.pack(side="left", padx=(0, 12))
+        refresh_explanation = tk.Label(
+            freshness,
+            text="Automatic checks read tags saved with each sound. Reload tags from Live also reads "
+                 "Live's automatic tags. Rescan library finds added or removed sounds.",
+            bg=theme["bg_dark"], fg=theme["fg_muted"], anchor="w",
+            font=("Segoe UI", 8), justify="left",
+        )
+        refresh_explanation.pack(fill="x", pady=(3, 0))
+        refresh_explanation.bind(
+            "<Configure>",
+            lambda event: refresh_explanation.configure(wraplength=max(1, event.width)),
+        )
         self.freshness_label = tk.Label(
             freshness, textvariable=self.freshness_var, bg=theme["bg_dark"],
             fg=theme["fg_muted"], anchor="w", font=("Segoe UI", 8),
             wraplength=800, justify="left"
         )
-        self.freshness_label.pack(side="left", fill="x", expand=True)
+        self.freshness_label.pack(fill="x", expand=True)
+        self.freshness_label.bind(
+            "<Configure>",
+            lambda event: self.freshness_label.configure(wraplength=max(100, event.width - 4)),
+        )
+        # Automatic fingerprinting after scans: hidden until there is something to say.
+        self.fingerprint_row = tk.Frame(freshness, bg=theme["bg_dark"])
+        self.fingerprint_icon = tk.Label(
+            self.fingerprint_row, image=gui_theme.fingerprint_icon(self), bg=theme["bg_dark"],
+        )
+        self.fingerprint_icon.pack(side="left", padx=(0, 6))
+        self.fingerprint_button = tk.Button(
+            self.fingerprint_row, text="Stop", command=self._fingerprint_action,
+            bg=theme["btn_secondary"], fg=theme["fg_light"],
+            activebackground=theme["btn_secondary_hover"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"], bd=1, font=("Segoe UI", 8),
+        )
+        self.fingerprint_progress = ttk.Progressbar(
+            self.fingerprint_row, mode="determinate", length=110,
+            style=gui_theme.green_progress_style(self.fingerprint_row),
+        )
+        self.fingerprint_text = tk.StringVar(master=self, value="")
+        self.fingerprint_label = tk.Label(
+            self.fingerprint_row, textvariable=self.fingerprint_text, bg=theme["bg_dark"],
+            fg=theme["fg_muted"], anchor="w", justify="left", font=("Segoe UI", 8), wraplength=600,
+        )
+        self.fingerprint_label.pack(side="left", fill="x", expand=True)
+        self.fingerprint_label.bind(
+            "<Configure>",
+            lambda event: self.fingerprint_label.configure(wraplength=max(100, event.width - 4)),
+        )
+        self._fingerprint_after = None
+        self._fingerprint_busy = False
+        self._fingerprint_action_state = None
+        self.winfo_toplevel().bind(
+            sound_match_dialog.LISTENING_CHANGED, self._show_fingerprinting, add="+",
+        )
         selection_bar = tk.Frame(self._editable_content, bg=theme["bg_dark"])
         selection_bar.pack(fill="x", padx=15, pady=(0, 5))
         tk.Label(
@@ -248,7 +325,6 @@ class TagsTab(ttk.Frame):
         ).pack(side="left")
         self._selection_buttons = {}
         for text, command in (
-            ("Select page", self._select_page),
             ("Select all matching", self._select_all_matching),
             ("Clear selection", self._clear_selection),
         ):
@@ -266,50 +342,22 @@ class TagsTab(ttk.Frame):
         browser = self.browser_panes
         browser.pack(fill="both", expand=True, padx=15, pady=(0, 8))
         sidebar = tk.Frame(
-            browser, bg=theme["bg_field"], width=200, bd=1, relief="solid",
+            browser, bg=theme["bg_field"], width=200, bd=0, highlightthickness=1, relief="flat",
             highlightbackground=theme["border"], highlightcolor=theme["border"]
         )
         browser.add(sidebar, minsize=150, width=200, stretch="never")
-        collection_tabs = ttk.Notebook(sidebar)
-        self.collection_tabs = collection_tabs
-        collection_tabs.pack(fill="x", padx=5, pady=(6, 0))
-        collections_panel = tk.Frame(collection_tabs, bg=theme["bg_field"])
-        saved_panel = tk.Frame(collection_tabs, bg=theme["bg_field"])
-        collection_tabs.add(collections_panel, text="Collections")
-        collection_tabs.add(saved_panel, text="Saved")
         self.collection_list = tk.Listbox(
-            collections_panel, height=3, bg=theme["bg_field"], fg=theme["fg_light"],
+            sidebar, height=3, bg=theme["bg_field"], fg=theme["fg_light"],
             selectbackground=theme["tag_enabled"], selectforeground="white",
             relief="flat", highlightthickness=0, activestyle="none",
             exportselection=False
         )
+        tk.Label(
+            sidebar, text="Collections", bg=theme["bg_field"], fg=theme["fg_muted"],
+            font=("Segoe UI", 9, "bold"), anchor="w"
+        ).pack(fill="x", padx=10, pady=(6, 4))
         self.collection_list.pack(fill="x", padx=5)
         self.collection_list.bind("<<ListboxSelect>>", self._collection_selected)
-        saved_frame = tk.Frame(saved_panel, bg=theme["bg_field"])
-        saved_frame.pack(fill="x", padx=5)
-        saved_scroll = ttk.Scrollbar(saved_frame, orient="vertical")
-        saved_scroll.pack(side="right", fill="y")
-        self.saved_collection_list = tk.Listbox(
-            saved_frame, height=2, exportselection=False, activestyle="none",
-            bg=theme["bg_field"], fg=theme["fg_light"], relief="flat",
-            highlightthickness=0, selectbackground=theme["tag_enabled"],
-            selectforeground="white", yscrollcommand=saved_scroll.set
-        )
-        self.saved_collection_list.pack(side="left", fill="x", expand=True)
-        saved_scroll.configure(command=self.saved_collection_list.yview)
-        self.saved_collection_list.bind("<<ListboxSelect>>", self._saved_collection_selected)
-        saved_actions = tk.Frame(saved_panel, bg=theme["bg_field"])
-        saved_actions.pack(fill="x", padx=5, pady=(4, 0))
-        self.save_collection_button = tk.Button(
-            saved_actions, text="Save current...", command=self._save_current_search,
-            bg=theme["btn_secondary"], fg=theme["fg_light"], bd=1
-        )
-        self.save_collection_button.pack(side="left")
-        self.delete_collection_button = tk.Button(
-            saved_actions, text="Delete", command=self._delete_selected_collection,
-            bg=theme["btn_secondary"], fg=theme["fg_light"], bd=1
-        )
-        self.delete_collection_button.pack(side="left", padx=4)
         tk.Label(
             sidebar, text="Tags", bg=theme["bg_field"], fg=theme["fg_muted"],
             font=("Segoe UI", 9, "bold"), anchor="w"
@@ -318,7 +366,7 @@ class TagsTab(ttk.Frame):
         tag_navigation.pack(fill="x", padx=5)
         self.tag_source_picker = ttk.Combobox(
             tag_navigation, textvariable=self.tag_source_var, state="readonly",
-            values=("All tags", "Live manual tags", "Generated tags"), width=15
+            values=("All tags", "Live tags", "Generated tags"), width=15
         )
         self.tag_source_picker.pack(fill="x")
         self.tag_source_picker.bind("<<ComboboxSelected>>", self._tag_navigation_changed)
@@ -369,12 +417,17 @@ class TagsTab(ttk.Frame):
         self.tag_list.bind("<KeyRelease-Down>", self._tag_selected, add="+")
         self.tag_list.bind("<Return>", self._tag_selected, add="+")
         wrapper = tk.Frame(
-            browser, bg=theme["bg_field"], bd=1, relief="solid",
+            browser, bg=theme["bg_field"], bd=0, highlightthickness=1, relief="flat",
             highlightbackground=theme["border"], highlightcolor=theme["border"]
         )
         browser.add(wrapper, minsize=300, width=500, stretch="always")
         page_controls = tk.Frame(wrapper, bg=theme["bg_field"])
         page_controls.pack(side="bottom", fill="x", pady=4)
+        self.duration_check = DurationCheck(
+            wrapper, self._durations_ready, on_update=self._durations_updated,
+            automatic=True,
+        )
+        self.duration_check.frame.pack(side="bottom", fill="x")
         self.previous_page_button = tk.Button(
             page_controls, text="Previous page", command=self._previous_page,
             bg=theme["btn_secondary"], fg=theme["fg_light"],
@@ -398,26 +451,33 @@ class TagsTab(ttk.Frame):
         horizontal_scrollbar.pack(side="bottom", fill="x")
         self.asset_tree = ttk.Treeview(
             wrapper,
-            columns=("Filename", "Folder"),
+            columns=("Filename", "Length", "Folder"),
             show="headings",
             selectmode="extended",
             yscrollcommand=vertical_scrollbar.set,
             xscrollcommand=horizontal_scrollbar.set
         )
+        gui_theme.bind_select_all(self.asset_tree, self._select_all_matching)
+        gui_theme.show_fingerprint_column(self.asset_tree, self._sort_assets)
         self.asset_tree.pack(fill="both", expand=True)
         vertical_scrollbar.config(command=self.asset_tree.yview)
         horizontal_scrollbar.config(command=self.asset_tree.xview)
-        for column, width in (("Filename", 280), ("Folder", 220)):
-            self.asset_tree.heading(column, text=column)
-            self.asset_tree.column(column, width=width, anchor="w")
+        for column, width in (("Filename", 280), ("Length", 85), ("Folder", 220)):
+            self.asset_tree.heading(
+                column, text=f"{column} ^" if column == "Filename" else f"{column} <>",
+                command=lambda column=column: self._sort_assets(column),
+            )
+            self.asset_tree.column(column, width=width, minwidth=70 if column == "Length" else 20,
+                                   stretch=column != "Length", anchor="w")
 
         selected = tk.Frame(
-            browser, bg=theme["bg_field"], bd=1, relief="solid",
+            browser, bg=theme["bg_field"], bd=0, highlightthickness=1, relief="flat",
             highlightbackground=theme["border"], highlightcolor=theme["border"]
         )
         self.inspector = selected
         browser.add(selected, minsize=280, width=310, stretch="never")
         selected_header = tk.Frame(selected, bg=theme["bg_field"])
+        self._inspector_header = selected_header
         selected_header.pack(fill="x", padx=10, pady=(7, 0))
         tk.Label(
             selected, textvariable=self.selected_asset_var,
@@ -425,27 +485,10 @@ class TagsTab(ttk.Frame):
             wraplength=275, justify="left", anchor="w"
         ).pack(in_=selected_header, fill="x")
         playback_row = tk.Frame(selected, bg=theme["bg_field"])
+        self.playback_row = playback_row
         playback_row.pack(fill="x", padx=10, pady=(8, 0))
-        favorite_row = tk.Frame(selected, bg=theme["bg_field"])
-        favorite_row.pack(fill="x", padx=10, pady=(8, 0))
-        self.favorite_button = tk.Button(
-            favorite_row, text="Favorite selected", command=self.toggle_selected_favorite,
-            bg=theme["tag_enabled"], fg="white",
-            activebackground=theme["tag_enabled"], activeforeground="white",
-            bd=1, padx=8
-        )
-        self.favorite_button.pack(side="left")
-        self.unfavorite_button = tk.Button(
-            favorite_row, text="Unfavorite", command=self.bulk_remove_favorite,
-            bg=theme["btn_secondary"], fg=theme["fg_light"], bd=1
-        )
-        self.unfavorite_button.pack(side="left", padx=(6, 0))
-        self.autoplay_check = tk.Checkbutton(
-            playback_row, text="Auto-play", variable=self.autoplay_var,
-            bg=theme["bg_field"], fg=theme["fg_light"], selectcolor=theme["bg_dark"],
-            activebackground=theme["bg_field"], activeforeground=theme["fg_light"],
-            disabledforeground=theme["fg_muted"]
-        )
+        discovery_actions = tk.Frame(selected, bg=theme["bg_field"])
+        discovery_actions.columnconfigure(0, weight=1)
         self.play_button = tk.Button(
             playback_row, text="Play sound", command=self.play_selected_sound,
             bg=theme["btn_secondary"], fg=theme["fg_light"],
@@ -455,30 +498,52 @@ class TagsTab(ttk.Frame):
         )
         self.play_button.pack(side="left")
         tk.Button(
-            playback_row, text="Stop", command=self.stop_sound,
+            playback_row, text=f"{gui_theme.STOP_SYMBOL} Stop", command=self.stop_sound,
             bg=theme["btn_secondary"], fg=theme["fg_light"],
             activebackground=theme["btn_secondary_hover"], bd=1, padx=8
         ).pack(side="left", padx=(6, 0))
-        self.autoplay_check.pack(side="left", padx=(6, 0))
-        tk.Label(
+        selected_folder_label = tk.Label(
             selected,
             textvariable=self.selected_tags_var,
             font=("Segoe UI", 9), bg=theme["bg_field"], fg=theme["fg_muted"],
             justify="left", wraplength=275, anchor="w"
-        ).pack(anchor="w", padx=10, pady=(2, 7))
-        self.waveform_canvas = tk.Canvas(
-            selected, height=24, bg=theme["bg_dark"], highlightthickness=1,
-            highlightbackground=theme["border"]
         )
+        selected_folder_label.pack(fill="x", padx=10, pady=(2, 7))
+        selected_folder_label.bind(
+            "<Configure>",
+            lambda event: selected_folder_label.configure(
+                wraplength=max(120, event.width - 4)
+            ),
+        )
+        self.waveform = WaveformPreview(
+            selected, on_seek=self._seek_waveform, height=24, empty_message="",
+        )
+        self.waveform_canvas = self.waveform.canvas
         self.waveform_canvas.pack(fill="x", padx=10, pady=(0, 6))
-        editor_actions = tk.Frame(selected, bg=theme["bg_field"])
-        editor_actions.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
+        discovery_actions.pack(fill="x", padx=10, pady=(0, 8))
+        self.find_related_button = tk.Button(
+            discovery_actions, text="Find related sounds", command=self._find_related,
+            bg=theme["btn_secondary"], fg=theme["fg_light"],
+            activebackground=theme["btn_secondary_hover"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"], state="disabled", bd=1,
+        )
+        self.find_related_button.grid(row=0, column=0, sticky="nsew")
+        self.find_related_button.bind(
+            "<Configure>",
+            lambda event: event.widget.configure(wraplength=max(1, event.width - 18)),
+        )
         tag_summary = tk.Frame(selected, bg=theme["bg_field"])
         tag_summary.pack(fill="both", expand=True, padx=10, pady=(0, 8))
+        tag_header = tk.Frame(tag_summary, bg=theme["bg_field"])
+        tag_header.pack(fill="x", pady=(0, 4))
         tk.Label(
-            tag_summary, text="TAGS", bg=theme["bg_field"], fg=theme["accent_neon"],
+            tag_header, text="TAGS", bg=theme["bg_field"], fg=theme["accent_neon"],
             font=("Segoe UI", 9, "bold"), anchor="w"
-        ).pack(fill="x", pady=(0, 4))
+        ).pack(side="left")
+        tk.Label(
+            tag_header, text="Right-click a sound to edit", bg=theme["bg_field"],
+            fg=theme["fg_muted"], font=("Segoe UI", 8),
+        ).pack(side="right")
         summary_scroll = ttk.Scrollbar(tag_summary)
         summary_scroll.pack(side="right", fill="y")
         self.assigned_tags_text = tk.Text(
@@ -488,23 +553,66 @@ class TagsTab(ttk.Frame):
         )
         self.assigned_tags_text.pack(fill="both", expand=True)
         summary_scroll.configure(command=self.assigned_tags_text.yview)
-        self.edit_live_tags_button = tk.Button(
-            editor_actions, text="Edit Live tags...", command=self._open_tag_editor,
-            bg=theme["btn_primary"], fg=theme["btn_primary_fg"], bd=1
-        )
-        self.edit_live_tags_button.pack(side="left")
         self.asset_tree.bind("<<TreeviewSelect>>", self._page_selection_changed)
-        self.asset_tree.bind("<Double-1>", lambda _event: self._open_asset_details())
+        self.sound_menu = gui_theme.bind_sound_context_menu(
+            self.asset_tree, self._sound_context_actions,
+            is_sound=lambda row: row in self._asset_paths,
+            sound_key=lambda row: self._asset_paths.get(row),
+            busy=lambda: self._quarantine_pending or bool(self._live_batch_dialog),
+        )
         self.asset_tree.bind("<space>", self._shortcut_play_toggle)
         self.asset_tree.bind("<KeyPress-f>", self._shortcut_favorite)
-        self.bind_all("<Control-f>", self._shortcut_focus_search, add="+")
-        self._refresh_saved_collections()
+        # Bind to this application's toplevel, not Tk's global "all" tag, so
+        # Ctrl+F in a separate dialog cannot steal focus from that dialog.
+        self._search_shortcut_root = self.winfo_toplevel()
+        self._search_shortcut_bind_id = self._search_shortcut_root.bind(
+            "<Control-f>", self._shortcut_focus_search, add="+",
+        )
+        self.bind("<Destroy>", self._cleanup_search_shortcut, add="+")
         self._refresh_filter_chips()
         self._show_selected_asset()
 
-    def _open_tag_editor(self):
+    def show_library_help(self):
+        from tab_cover import open_guide
+        open_guide(self, "Find sounds in your library")
+
+    def _sound_context_actions(self):
+        paths = self._selected_paths()
+        actions = [
+            ("Edit Live tags…", lambda: self._open_tag_editor(paths), self._tag_actions_enabled),
+            ("Add to Favorites", lambda: self._context_favorites(paths), self._sound_actions_enabled),
+            ("Remove from Favorites", lambda: self._context_favorites(paths, remove=True), self._sound_actions_enabled),
+            ("Move to quarantine…", lambda: self._move_selected_to_quarantine(paths), self._sound_actions_enabled),
+        ]
+        if len(paths) == 1:
+            actions.extend((
+                ("Play sound", self.play_selected_sound, self._sound_actions_enabled),
+                ("Find related sounds", self._find_related, self._sound_actions_enabled),
+            ))
+        return actions
+
+    def _context_favorites(self, paths, *, remove=False):
+        try:
+            self._update_favorites(paths, remove=remove)
+        except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+            messagebox.showerror("Live Favorites Update Failed", str(error), parent=self.winfo_toplevel())
+
+    def _open_tag_editor(self, paths=None):
+        try:
+            paths = tuple(self._selected_paths()) if paths is None else tuple(paths)
+            if not paths:
+                raise ValueError("Select one or more sounds first.")
+        except ValueError as error:
+            show_notice(
+                self.winfo_toplevel(), "Edit Live tags",
+                str(error),
+            )
+            return
         self._load_live_tag_suggestions()
-        self._open_live_batch()
+        self._open_live_batch(paths)
+
+    def _set_edit_live_tags_enabled(self, enabled):
+        self._tag_actions_enabled = enabled
 
     def _toggle_inspector(self):
         if self.inspector_visible_var.get():
@@ -522,7 +630,7 @@ class TagsTab(ttk.Frame):
             return
         results = queue.Queue()
         self._tag_suggestions_queue = results
-        self.tag_suggestions_status.set("Loading tag choices in the background...")
+        self.tag_suggestions_status.set("Loading tag choices in the background…")
         def worker():
             try:
                 tags = sorter_engine.list_indexed_tags(library_root=scope[0])
@@ -571,7 +679,7 @@ class TagsTab(ttk.Frame):
             databases = live_catalog.available_databases()
             if len(databases) != 1:
                 if databases:
-                    self._set_status("Multiple Live databases found. Use Tag suggestions source... in the tag editor to choose one.")
+                    self._set_status("Multiple Live databases found. Use Change suggestion source… in the tag editor to choose one.")
                 return
             database = str(databases[0])
         if database == self._live_vocabulary_database:
@@ -632,7 +740,7 @@ class TagsTab(ttk.Frame):
         results = queue.Queue()
         self._live_refresh_queue = results
         self._show_selected_asset()
-        self._set_status(f"Reading Live metadata for {len(paths):,} selected sounds...")
+        self._set_status(f"Reading Live metadata for {len(paths):,} selected sounds…")
         def worker():
             try:
                 sorter_engine.refresh_live_tag_cache(paths)
@@ -691,7 +799,7 @@ class TagsTab(ttk.Frame):
         dialog.review()
         return True
 
-    def _open_live_batch(self):
+    def _open_live_batch(self, paths=None):
         if self._live_batch_dialog is not None:
             self._live_batch_dialog.lift()
             return
@@ -699,7 +807,7 @@ class TagsTab(ttk.Frame):
             show_notice(self.winfo_toplevel(), "Edit Live tags", "Wait for the metadata refresh to finish.")
             return
         try:
-            paths = tuple(self._selected_paths())
+            paths = tuple(paths) if paths is not None else tuple(self._selected_paths())
         except ValueError as error:
             messagebox.showerror("Edit Live tags", str(error))
             return
@@ -713,108 +821,54 @@ class TagsTab(ttk.Frame):
         except tk.TclError:
             return False
 
-    def _shortcut_focus_search(self, _event):
-        if not self._tab_is_visible():
+    def _cleanup_search_shortcut(self, event):
+        if event.widget is not self or not self._search_shortcut_bind_id:
+            return
+        try:
+            root = self._search_shortcut_root
+            binding = self._search_shortcut_bind_id
+            key = ("bind", root._w, "<Control-f>")
+            lines = root.tk.call(key).split("\n")
+            prefix = f'if {{"[{binding} '
+            # Older Tkinter unbind(sequence, funcid) removes every handler.
+            root.tk.call(*key, "\n".join(line for line in lines if not line.startswith(prefix)))
+            root.deletecommand(binding)
+        except tk.TclError:
+            pass
+        self._search_shortcut_bind_id = None
+
+    def _shortcut_focus_search(self, event):
+        if (event.widget.winfo_toplevel()._w != self._search_shortcut_root._w
+                or not self._tab_is_visible()):
             return None
         self.search_entry.focus_set()
         self.search_entry.select_range(0, "end")
         return "break"
 
     def _shortcut_play_toggle(self, _event):
-        if self._audio_process is not None and self._audio_process.poll() is None:
-            self.stop_sound()
-        else:
-            self.play_selected_sound()
-        return "break"
-
-    def _shortcut_favorite(self, _event):
-        if self._selected_path():
-            self.toggle_selected_favorite()
-        return "break"
-
-    def _saved_searches_file(self):
-        return os.path.join(
-            os.path.dirname(os.path.abspath(sorter_engine.CONFIG_FILE)), "saved_searches.json"
-        )
-
-    def _load_saved_searches(self):
         try:
-            with open(self._saved_searches_file(), "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            if not isinstance(data, list) or any(
-                not isinstance(item, dict)
-                or not isinstance(item.get("name"), str) or not item["name"].strip()
-                or any(not isinstance(item.get(key, ""), str) for key in ("text", "tag"))
-                or item.get("collection", "All sounds") not in (
-                    "All sounds", "Favorites", "Loops", "One-shots", "MIDI"
-                )
-                for item in data
-            ):
-                raise ValueError("Saved collections must contain named searches with valid filters.")
-            return data
-        except FileNotFoundError:
-            return []
-        except (OSError, ValueError) as error:
-            messagebox.showerror("Saved collections", f"Could not load saved collections: {error}")
-            return None
-
-    def _write_saved_searches(self, items):
-        temporary_path = None
-        try:
-            path = self._saved_searches_file()
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=os.path.dirname(path),
-                prefix="saved_searches-", suffix=".tmp", delete=False
-            ) as handle:
-                temporary_path = handle.name
-                json.dump(items, handle, indent=2)
-            os.replace(temporary_path, path)
+            if self._audio_preview.has_active_process:
+                self.stop_sound()
+            else:
+                self.play_selected_sound()
         except OSError as error:
-            messagebox.showerror("Saved collections", f"Could not save collections: {error}")
-            return False
-        finally:
-            if temporary_path and os.path.exists(temporary_path):
-                os.remove(temporary_path)
-        self._refresh_saved_collections()
-        return True
+            self._set_status(f"Playback failed: {error}")
+        return "break"
 
-    def _refresh_saved_collections(self):
-        items = self._load_saved_searches()
-        self._saved_collections = items if items is not None else []
-        self.saved_collection_list.delete(0, "end")
-        for item in self._saved_collections:
-            self.saved_collection_list.insert("end", item["name"])
-        if not self._saved_collections:
-            self.saved_collection_list.insert(
-                "end", "Could not load collections" if items is None else "No saved collections"
-            )
-        self._sync_saved_collection_selection()
-
-    def _sync_saved_collection_selection(self):
-        self.saved_collection_list.selection_clear(0, "end")
-        for index, item in enumerate(self._saved_collections):
-            if (
-                item.get("text", "") == self.search_var.get().strip()
-                and (item.get("collection") or "All sounds") == self._active_collection
-                and item.get("tag", "") == self.active_tag_filter
-            ):
-                self.saved_collection_list.selection_set(index)
-                break
-
-    def _saved_collection_selected(self, _event=None):
-        selection = self.saved_collection_list.curselection()
-        if selection and selection[0] < len(self._saved_collections):
-            self._apply_saved_search(self._saved_collections[selection[0]])
-
-    def _delete_selected_collection(self):
-        selection = self.saved_collection_list.curselection()
-        if selection and selection[0] < len(self._saved_collections):
-            self._delete_saved_search(self._saved_collections[selection[0]])
-        else:
-            show_notice(
-                self.winfo_toplevel(), "Saved collections",
-                "Select a saved collection to delete it. Your sounds and tags are not affected."
-            )
+    def _shortcut_favorite(self, event):
+        # Ignore modifiers while leaving Caps Lock and, outside macOS, Num Lock alone.
+        modifiers = 0x01 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80 | 0x20000
+        if sys.platform == "darwin":
+            modifiers |= 0x10
+        if event.state & modifiers:
+            return None
+        try:
+            self._selected_path()
+        except ValueError:
+            self._set_status("Select one sound to change its Favorite.")
+            return "break"
+        self.toggle_selected_favorite()
+        return "break"
 
     def _refresh_filter_chips(self):
         for widget in self.filter_chips.winfo_children():
@@ -839,7 +893,6 @@ class TagsTab(ttk.Frame):
                 self.filter_chips, text="Clear all", command=self._clear_all_filters,
                 bg=theme["btn_secondary"], fg=theme["fg_light"], bd=1
             ).grid(row=0, column=len(filters), sticky="w", padx=3)
-        self._sync_saved_collection_selection()
 
     def _clear_filter(self, kind):
         if kind == "search":
@@ -852,6 +905,7 @@ class TagsTab(ttk.Frame):
         self._reload_filter_results()
 
     def _clear_all_filters(self):
+        self._reset_related()
         self.search_var.set("")
         self._active_collection = "All sounds"
         self.favorites_only = False
@@ -866,22 +920,130 @@ class TagsTab(ttk.Frame):
         self._safe_render_results()
         self._request_sidebar_load(gui_theme.USER_LIBRARY_PATH)
 
-    def _describe_search(self, item):
-        parts = []
-        if item.get("collection") and item["collection"] != "All sounds":
-            parts.append(item["collection"])
-        if item.get("tag"):
-            parts.append(f"tag '{item['tag']}'")
-        if item.get("text"):
-            parts.append(f"text '{item['text']}'")
-        return ", ".join(parts) or "everything"
+    def _open_listening(self):
+        window = self._listening_window
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            return
+        self._listening_window = sound_match_dialog.open_placement_review(self)
+        self.winfo_toplevel().event_generate(sound_match_dialog.LISTENING_CHANGED)
+
+    def _find_related(self):
+        if not sound_match_dialog.listening_ready():
+            self._find_related_by_tags()
+            return
+        theme = gui_theme.THEME
+        menu = tk.Menu(
+            self, tearoff=0, bg=theme["bg_panel"], fg=theme["fg_light"],
+            activebackground=theme["btn_secondary_hover"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"], bd=0, relief="flat",
+        )
+        menu.add_command(label="Find sounds with the same Live tags", command=self._find_related_by_tags)
+        menu.add_command(label=sound_match_dialog.FIND_ALIKE_LABEL, command=self._find_sound_alike)
+        button = self.find_related_button
+        try:
+            menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _find_sound_alike(self):
+        try:
+            path = self._selected_path()
+        except ValueError as error:
+            show_notice(self.winfo_toplevel(), "Find related sounds", str(error))
+            return
+        sound_match_dialog.SimilarSoundsWindow(self, path)
+
+    def _find_related_by_tags(self):
+        try:
+            path = self._selected_path()
+            query, tags = sorter_engine.describe_shared_live_tag_search(path)
+        except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+            messagebox.showerror(
+                "Find related sounds",
+                f"{error}\n\nCheck the sound's Live tags or refresh the Live catalog.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+        self._related_example = path
+        self._related_library_root = gui_theme.USER_LIBRARY_PATH
+        self._related_query = query
+        self._related_tags = tags
+        self._related_epoch += 1
+        self._related_page_data = None
+        self._related_pending = None
+        self.search_var.set("")
+        self._active_collection = "All sounds"
+        self.active_tag_filter = ""
+        self.favorites_only = False
+        self.related_bar.pack(fill="x", padx=15, pady=(0, 4), after=self.filter_chips)
+        self.related_original.set_path(path)
+        self.related_comparison.pack(fill="x", padx=15, pady=(0, 4), after=self.related_bar)
+        self._reload_filter_results()
+
+    def _reset_related(self):
+        if self.__dict__.get("_related_example") is not None:
+            self._related_epoch += 1
+        self._related_example = None
+        self._related_query = ""
+        self._related_tags = ()
+        self._related_library_root = None
+        self._related_page_data = None
+        self._related_pending = None
+        self.related_progress.stop()
+        self.related_progress.pack_forget()
+        self.related_bar.pack_forget()
+        self.related_comparison.pack_forget()
+        self.related_original.set_path(None)
+        self.related_waveform.select(())
+
+    def _play_related_original(self, path):
+        try:
+            self._play_sound(path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Play original", str(error), parent=self.winfo_toplevel())
+        else:
+            if not self._audio_preview.uses_default_player:
+                self._set_status(f"Playing original: {os.path.basename(path)}.")
+
+    def _seek_related_original(self, path, seconds):
+        self._seek_waveform(path, seconds)
+
+    def _clear_related(self):
+        self._reset_related()
+        self._reload_filter_results()
+
+    def _browser_search(self, search, collection):
+        collection_query = {
+            "Loops": "type:loop", "One-shots": "type:one-shot", "MIDI": "type:midi",
+        }.get(collection, "")
+        return " ".join(part for part in (
+            self.__dict__.get("_related_query", ""), search.strip(), collection_query,
+        ) if part)
+
+    def _invalidate_related_results(self, *, clear_selection=False):
+        if self.__dict__.get("_related_example") is not None:
+            self._related_epoch += 1
+            self._related_page_data = None
+            if clear_selection:
+                self._capture_page_selection()
+                if self._selection_paths:
+                    self._clear_selection()
+                    self._set_status("Selection cleared because library data changed. Select sounds again.")
+
+    def _invalidate_discovery_cache(self):
+        self._discovery_revision = self.__dict__.get("_discovery_revision", 0) + 1
+        self._discovery_cache = None
+
+    def _discovery_scope(self):
+        return (
+            gui_theme.USER_LIBRARY_PATH,
+            self.__dict__.get("_discovery_revision", 0),
+            sorter_engine._index_fingerprint(),
+        )
 
     def _open_discovery_filters(self):
-        try:
-            tags = sorter_engine.list_indexed_tags(gui_theme.USER_LIBRARY_PATH)
-        except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
-            messagebox.showerror("Discovery filters", str(error))
-            return
         dialog = tk.Toplevel(self)
         dialog.title("Add discovery filters")
         dialog.minsize(580, 490)
@@ -889,19 +1051,40 @@ class TagsTab(ttk.Frame):
         theme = gui_theme.THEME
         dialog.configure(bg=theme["bg_dark"])
         ttk.Label(
-            dialog, text="Add constraints to the current search. Saved collections remember them.",
+            dialog, text="Choose tags to narrow the current search.",
             wraplength=540
         ).pack(fill="x", padx=12, pady=10)
-        ttk.Label(
-            dialog, text="Choose tags (Ctrl/Shift for several). Live assignments appear first."
-        ).pack(anchor="w", padx=12)
-        tags = [
-            (tag, count) for tag, count in tags
-            if tag.startswith((ableton_tags.CACHE_PREFIX, "category:", "name:"))
-        ]
-        ordered = sorted(tags, key=lambda row: (
-            not row[0].startswith(ableton_tags.CACHE_PREFIX), row[0].casefold()
-        ))
+        status_row = ttk.Frame(dialog)
+        status_row.pack(fill="x", padx=12)
+        status = tk.StringVar(dialog, value="")
+        ttk.Label(status_row, textvariable=status, wraplength=420, justify="left").pack(
+            side="left", fill="x", expand=True,
+        )
+        progress = ttk.Progressbar(
+            status_row, mode="indeterminate", length=70,
+            style=gui_theme.green_progress_style(dialog),
+        )
+        retry = ttk.Button(status_row, text="Retry", command=lambda: load_tags())
+        ordered = []
+        loaded_scope = None
+        timer_id = None
+        polling = []
+
+        def schedule(delay, callback):
+            nonlocal timer_id
+            timer_id = dialog.after(delay, callback)
+
+        def cancel_timer(event):
+            nonlocal timer_id, insert_batch
+            if event.widget is dialog and timer_id is not None:
+                dialog.after_cancel(timer_id)
+                timer_id = None
+            if event.widget is dialog:
+                # Break recursive callback cycles while Tk variables are still on the UI thread.
+                polling.clear()
+                insert_batch = None
+
+        dialog.bind("<Destroy>", cancel_timer, add="+")
         frame = ttk.Frame(dialog)
         frame.pack(fill="both", expand=True, padx=12, pady=5)
         scroll = ttk.Scrollbar(frame)
@@ -910,48 +1093,194 @@ class TagsTab(ttk.Frame):
             frame, selectmode="extended", exportselection=False, height=8,
             yscrollcommand=scroll.set, bg=theme["bg_field"], fg=theme["fg_light"],
             selectbackground=theme["tag_enabled"], selectforeground=theme["fg_light"],
-            highlightbackground=theme["border"], highlightcolor=theme["accent_neon"],
+            highlightbackground=theme["border"], highlightcolor=theme["tag_enabled"],
             highlightthickness=1, bd=0, relief="flat", activestyle="dotbox",
-            font=("Segoe UI", 9)
+            font=("Segoe UI", 9), state="disabled",
         )
+        select_tags = gui_theme.bind_list_select_all(listing, lambda: listing.cget("state") == "normal")
         listing.pack(fill="both", expand=True)
         scroll.configure(command=listing.yview)
-        for tag, count in ordered:
-            listing.insert("end", f"{tag} ({count})")
-        mode = tk.StringVar(dialog, value="Match all")
-        ttk.Combobox(
-            dialog, textvariable=mode, state="readonly",
-            values=("Match all", "Match any", "Exclude selected")
-        ).pack(fill="x", padx=12, pady=4)
-        live_state = tk.StringVar(dialog, value="Any manual Live tags")
-        ttk.Combobox(
-            dialog, textvariable=live_state, state="readonly",
-            values=("Any manual Live tags", "No manual Live tags", "Has manual Live tags")
-        ).pack(fill="x", padx=12, pady=4)
-        ttk.Label(dialog, text="Missing Live group (optional; e.g. Character):").pack(anchor="w", padx=12)
+        mode = tk.StringVar(dialog, value="All selected tags")
+        live_state = tk.StringVar(dialog, value="Don't filter by manual tags")
         group = tk.StringVar(dialog)
+        options = ttk.Frame(dialog, name="discovery_options")
+        options.columnconfigure(1, weight=1)
+        ttk.Label(options, text="Use selected tags:").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Combobox(
-            dialog, textvariable=group,
-            values=sorted({
-                tag[len(ableton_tags.CACHE_PREFIX):].split("|")[0]
-                for tag, _count in tags if tag.startswith(ableton_tags.CACHE_PREFIX)
-            })
-        ).pack(fill="x", padx=12, pady=4)
+            options, textvariable=mode, state="readonly",
+            values=("All selected tags", "Any selected tag", "Exclude selected tags")
+        ).grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Label(options, text="Manual Live tags:").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        ttk.Combobox(
+            options, textvariable=live_state, state="readonly",
+            values=("Don't filter by manual tags", "No manual Live tags", "Has manual Live tags")
+        ).grid(row=1, column=1, sticky="ew", pady=2)
+        ttk.Label(options, text="Missing Live group:").grid(row=2, column=0, sticky="w", padx=(0, 8))
+        group_picker = ttk.Combobox(
+            options, textvariable=group,
+            values=(), state="disabled",
+        )
+        group_picker.grid(row=2, column=1, sticky="ew", pady=2)
         ttk.Label(
-            dialog, text="Manual Live filters use cached sidecar assignments, not automatic/factory "
-            "metadata. Rescan after external edits. Match-any tags form one OR set across the search.",
+            options, text="Manual Live tags exclude automatic and factory tags. "
+            "Any-tag choices are combined with earlier any-tag filters.",
             wraplength=540, justify="left"
-        ).pack(fill="x", padx=12, pady=6)
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        more_options = ttk.Button(dialog, text="More options…")
+        more_options.pack(anchor="w", padx=12, pady=(0, 4))
+        note = ttk.Label(
+            dialog, text="Live tags may be out of date. Refresh after changes in Live.",
+            wraplength=540, justify="left",
+        )
+        note.pack(fill="x", padx=12, pady=4)
+        def show_options():
+            more_options.pack_forget()
+            options.pack(fill="x", padx=12, pady=(0, 4), before=note)
+        more_options.configure(command=show_options)
         def apply():
+            if loaded_scope != self._discovery_scope():
+                listing.configure(state="disabled")
+                group_picker.configure(state="disabled")
+                apply_button.configure(state="disabled")
+                select_all_button.configure(state="disabled")
+                finish_error(ValueError("The library changed, or its tags were updated. Retry to load the current tags."))
+                return
             if self._add_discovery_filters(
                 [ordered[index][0] for index in listing.curselection()],
-                mode.get(), live_state.get(), group.get()
+                {
+                    "All selected tags": "Match all",
+                    "Any selected tag": "Match any",
+                    "Exclude selected tags": "Exclude selected",
+                }[mode.get()],
+                "Any manual Live tags" if live_state.get() == "Don't filter by manual tags" else live_state.get(),
+                group.get(), parent=dialog,
             ):
                 dialog.destroy()
-        ttk.Button(dialog, text="Add to search", command=apply).pack(side="right", padx=12, pady=12)
+        apply_button = ttk.Button(dialog, text="Add to search", command=apply, state="disabled")
+        apply_button.pack(side="right", padx=12, pady=12)
         ttk.Button(dialog, text="Cancel", command=dialog.destroy).pack(side="left", padx=12, pady=12)
+        select_all_button = ttk.Button(
+            dialog, text="Select all tags", command=select_tags, state="disabled",
+        )
+        select_all_button.pack(side="left", padx=(0, 12), pady=12)
 
-    def _add_discovery_filters(self, tags, mode, live_state, group):
+        def finish_error(error):
+            select_all_button.configure(state="disabled")
+            progress.stop()
+            progress.pack_forget()
+            retry.pack(side="right", padx=(6, 0))
+            status.set("Could not load tags. Retry or cancel.")
+            messagebox.showerror("Discovery filters", str(error), parent=dialog)
+
+        def insert_batch(start, groups, scope):
+            if scope[:2] != (gui_theme.USER_LIBRARY_PATH, self._discovery_revision):
+                listing.configure(state="disabled")
+                finish_error(ValueError("The library changed, or its tags were updated. Retry to load the current tags."))
+                return
+            end = min(start + 250, len(ordered))
+            listing.configure(state="normal")
+            if start < end:
+                listing.insert("end", *(f"{tag} ({count})" for tag, count in ordered[start:end]))
+            if end < len(ordered):
+                listing.configure(state="disabled")
+                status.set(f"Adding tags: {end:,} of {len(ordered):,}.")
+                schedule(1, lambda: insert_batch(end, groups, scope))
+                return
+            nonlocal loaded_scope
+            loaded_scope = scope
+            group_picker.configure(values=groups, state="normal")
+            select_all_button.configure(state="normal" if ordered else "disabled")
+            apply_button.configure(state="normal")
+            progress.stop()
+            progress.pack_forget()
+            status.set(
+                f"{len(ordered):,} tags available. Tags already used in Live are listed first. "
+                "Choose tags (Ctrl/Shift for several)."
+            )
+
+        def load_tags():
+            nonlocal ordered, loaded_scope
+            scope = self._discovery_scope()
+            root = scope[0]
+            results = queue.Queue()
+            ordered = []
+            loaded_scope = None
+            listing.configure(state="normal")
+            listing.delete(0, "end")
+            listing.configure(state="disabled")
+            group.set("")
+            group_picker.configure(values=(), state="disabled")
+            apply_button.configure(state="disabled")
+            select_all_button.configure(state="disabled")
+            retry.pack_forget()
+            status.set("Loading tags. Cancel closes this window; the database check finishes in the background.")
+            progress.pack(side="right", padx=(6, 0))
+            progress.start(40)
+
+            cached = self._discovery_cache
+            if scope[2] is not None and cached is not None and cached[0] == scope:
+                ordered, groups = cached[1:]
+                status.set("Preparing saved tag choices.")
+                insert_batch(0, groups, scope)
+                return
+
+            def worker():
+                reported = False
+                try:
+                    try:
+                        tags = [
+                            (tag, count) for tag, count in sorter_engine.list_indexed_tags(root)
+                            if tag.startswith((ableton_tags.CACHE_PREFIX, "category:", "name:"))
+                        ]
+                        tags.sort(key=lambda row: (
+                            not row[0].startswith(ableton_tags.CACHE_PREFIX), row[0].casefold()
+                        ))
+                        groups = sorted({
+                            tag[len(ableton_tags.CACHE_PREFIX):].split("|")[0]
+                            for tag, _count in tags if tag.startswith(ableton_tags.CACHE_PREFIX)
+                        })
+                    except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+                        results.put((None, None, error))
+                    else:
+                        results.put((tags, groups, None))
+                    reported = True
+                finally:
+                    if not reported:
+                        results.put((None, None, RuntimeError(
+                            f"Unexpected tag loading error: {sys.exc_info()[1]}"
+                        )))
+
+            def poll():
+                nonlocal ordered
+                try:
+                    tags, groups, error = results.get_nowait()
+                except queue.Empty:
+                    schedule(30, polling[0])
+                    return
+                polling.clear()
+                current_scope = self._discovery_scope()
+                if error is not None:
+                    finish_error(error)
+                elif scope[:2] == current_scope[:2] and scope[2] != current_scope[2]:
+                    retry.invoke()
+                elif scope != current_scope:
+                    finish_error(ValueError("The library changed, or its tags were updated. Retry to load the current tags."))
+                else:
+                    ordered = tags
+                    if scope[2] is not None:
+                        self._discovery_cache = (scope, tags, groups)
+                    insert_batch(0, groups, scope)
+
+            polling.append(poll)
+            try:
+                threading.Thread(target=worker, daemon=True).start()
+            except (OSError, RuntimeError) as error:
+                results.put((None, None, error))
+            schedule(30, polling[0])
+
+        load_tags()
+
+    def _add_discovery_filters(self, tags, mode, live_state, group, *, parent=None):
         try:
             if mode not in {"Match all", "Match any", "Exclude selected"}:
                 raise ValueError("Choose a supported tag matching mode.")
@@ -975,62 +1304,15 @@ class TagsTab(ttk.Frame):
             search = " ".join([self.search_var.get().strip(), *tokens]).strip()
             sorter_engine._discovery_clauses(sorter_engine._parse_asset_search(search))
         except ValueError as error:
-            messagebox.showerror("Discovery filters", str(error))
+            messagebox.showerror("Discovery filters", str(error), parent=parent or self.winfo_toplevel())
             return False
         self.search_var.set(search)
         self._reload_filter_results()
         return True
 
-    def _save_current_search(self):
-        item = {
-            "text": self.search_var.get().strip(),
-            "collection": self._active_collection,
-            "tag": self.active_tag_filter,
-        }
-        if not item["text"] and not item["tag"] and item["collection"] == "All sounds":
-            show_notice(
-                self.winfo_toplevel(), "Saved searches",
-                "Type a search or pick a category or tag first, then save it.",
-                heading="Nothing to save"
-            )
-            return
-        result = ask_fields(
-            self.winfo_toplevel(), "Save search",
-            f"This will remember: {self._describe_search(item)}.", ["Name"]
-        )
-        if not result or not result[0].strip():
-            return
-        item["name"] = result[0].strip()
-        existing = self._load_saved_searches()
-        if existing is None:
-            return
-        items = [i for i in existing if i["name"].lower() != item["name"].lower()]
-        items.append(item)
-        self._write_saved_searches(items)
-
-    def _apply_saved_search(self, item):
-        self.stop_sound()
-        self.search_var.set(item.get("text", ""))
-        self._active_collection = item.get("collection") or "All sounds"
-        self.favorites_only = self._active_collection == "Favorites"
-        self.active_tag_filter = item.get("tag", "")
-        self._page_index = 0
-        self._set_collection_selection()
-        self._tag_selection_generation = 0
-        self._safe_render_results()
-        self._request_sidebar_load(gui_theme.USER_LIBRARY_PATH)
-
-    def _delete_saved_search(self, item):
-        if not ask_confirm(
-            self.winfo_toplevel(), "Delete saved search",
-            f"Delete '{item['name']}'? Your sounds and tags are not affected.", "Delete"
-        ):
-            return
-        items = self._load_saved_searches()
-        if items is not None:
-            self._write_saved_searches([i for i in items if i["name"] != item["name"]])
-
     def refresh(self):
+        self._invalidate_discovery_cache()
+        self._invalidate_related_results()
         self._static_counts.clear()
         self._cached_tags = []
         self._cached_tag_scope = None
@@ -1041,7 +1323,17 @@ class TagsTab(ttk.Frame):
 
     def invalidate_library(self, _event=None):
         """Invalidates index-derived state and reloads now or on the next visit."""
-        self._clear_selection()
+        self._invalidate_discovery_cache()
+        self._invalidate_related_results()
+        self._tag_suggestions_revision += 1
+        if self._catalog_cancel is not None:
+            self._catalog_cancel.set()
+        self._capture_page_selection()
+        if self._selection_scope is not None and self._selection_scope[0] != gui_theme.USER_LIBRARY_PATH:
+            self._clear_selection()
+        else:
+            # Invalidate pending select-all jobs even if the captured selection is unchanged.
+            self._selection_revision += 1
         self._sidebar_generation += 1
         self._static_counts.clear()
         self._cached_tags = []
@@ -1056,7 +1348,101 @@ class TagsTab(ttk.Frame):
     def _set_freshness(self, text):
         scan = self._last_full_scan or "not this session"
         sync = self._last_metadata_sync or "not this session"
-        self.freshness_var.set(f"{text}\nFull scan: {scan} | Library Live-tag sync: {sync}")
+        catalog = self.__dict__.get("_catalog_freshness", "Live catalog: not checked this session.")
+        self.freshness_var.set(
+            f"{text}\nSounds last scanned: {scan} | Manual tags last checked: {sync}"
+            + (f"\n{catalog}" if text != catalog else "")
+        )
+
+    def _refresh_live_catalog(self, *, automatic=False):
+        if self._catalog_queue is not None:
+            if not automatic:
+                self._catalog_cancel.set()
+                self._catalog_freshness = "Stopping Live catalog refresh; previous snapshot retained."
+                self._set_freshness(self._catalog_freshness)
+            return
+        databases = live_catalog.available_databases()
+        database = self._selected_vocabulary_database
+        if database is None and len(databases) == 1:
+            database = str(databases[0])
+        elif database is None and not automatic:
+            database = filedialog.askopenfilename(
+                parent=self, title="Choose Live catalog (read only)",
+                initialdir=os.path.dirname(str(databases[0])) if databases else None,
+                filetypes=(("Live catalog database", "Live-files-*.db"), ("SQLite database", "*.db")),
+            )
+            if database:
+                self._selected_vocabulary_database = database
+        if not database:
+            self._catalog_freshness = (
+                "Live catalog not checked: choose a database with Reload tags from Live."
+                if databases else "Live catalog not found; showing the tags saved earlier."
+            )
+            self._set_freshness(self._catalog_freshness)
+            return
+        root = gui_theme.USER_LIBRARY_PATH
+        if not os.path.isdir(root):
+            self._catalog_freshness = "Live catalog not checked: User Library is unavailable."
+            self._set_freshness(self._catalog_freshness)
+            return
+        lease = gui_theme.claim_library_job(self, "Live catalog refresh", notify=not automatic)
+        if lease is None:
+            self._catalog_freshness = "Live catalog not refreshed; another library operation is running."
+            self._set_freshness(self._catalog_freshness)
+            return
+        results = queue.Queue()
+        cancel = threading.Event()
+        self._catalog_queue = results
+        self._catalog_cancel = cancel
+        self.catalog_button.configure(text="Stop Live catalog")
+        self._catalog_freshness = "Reading Live catalog; previous tags remain until the refresh completes."
+        self._set_freshness(self._catalog_freshness)
+        def worker():
+            try:
+                count = sorter_engine.refresh_live_catalog_tags(root, database, cancel=cancel.is_set)
+            except (OSError, ValueError, live_catalog.CatalogCancelled, sorter_engine.sqlite3.Error) as error:
+                results.put((None, error))
+            else:
+                results.put((count, None))
+        try:
+            thread = gui_theme.start_background_job(self, worker, cancel=cancel.set, lease=lease)
+        except RuntimeError as error:
+            results.put((None, error))
+            thread = True
+        if thread is None:
+            self._catalog_queue = None
+            self._catalog_cancel = None
+            self.catalog_button.configure(text="Reload tags from Live")
+            return
+        self.after(30, lambda: self._finish_catalog_refresh(root, results))
+
+    def _finish_catalog_refresh(self, root, results):
+        try:
+            count, error = results.get_nowait()
+        except queue.Empty:
+            self.after(30, lambda: self._finish_catalog_refresh(root, results))
+            return
+        self._catalog_queue = None
+        self._catalog_cancel = None
+        self._invalidate_discovery_cache()
+        self.catalog_button.configure(text="Reload tags from Live")
+        if isinstance(error, live_catalog.CatalogCancelled):
+            self._catalog_freshness = "Live catalog refresh stopped; previous snapshot retained."
+        elif error is not None:
+            self._catalog_freshness = f"Live catalog refresh failed; previous snapshot retained: {error}"
+            self._set_status(self._catalog_freshness)
+        elif root != gui_theme.USER_LIBRARY_PATH:
+            self._catalog_freshness = "Library location changed; refresh the Live catalog for this library."
+        else:
+            self._catalog_freshness = (
+                f"Live catalog snapshot: {count:,} indexed sounds matched at "
+                f"{datetime.datetime.now().strftime('%H:%M:%S')}. Refresh after changes in Live."
+            )
+            self._invalidate_related_results()
+            self._safe_render_results()
+            self._request_sidebar_load(root)
+            self._show_selected_asset()
+        self._set_freshness(self._catalog_freshness)
 
     def _monitor_toggled(self):
         if self.monitor_live_var.get():
@@ -1071,7 +1457,7 @@ class TagsTab(ttk.Frame):
         if not self.monitor_live_var.get() or not self._tab_is_visible():
             self._metadata_after_id = self.after(5000, self._poll_live_metadata)
             return
-        if self._refresh_running or self._live_refresh_queue is not None or self._live_batch_dialog is not None:
+        if self._refresh_running or self._live_refresh_queue is not None or self._live_batch_dialog is not None or self._catalog_queue is not None:
             self._set_freshness("Live-tag monitoring paused during scan / selected refresh / batch editing.")
             self._metadata_after_id = self.after(5000, self._poll_live_metadata)
             return
@@ -1088,8 +1474,7 @@ class TagsTab(ttk.Frame):
         results = queue.Queue()
         self._metadata_queue = results
         baseline, candidate = self._metadata_baseline, self._metadata_candidate
-        self._set_freshness("Checking manual Live sidecars in the background...")
-        self._show_selected_asset()
+        self._set_freshness("Checking Live tags in the background…")
         def worker():
             try:
                 state, snapshot = live_tag_sync.poll_live_metadata(root, baseline, candidate)
@@ -1105,7 +1490,6 @@ class TagsTab(ttk.Frame):
             return
         if thread is None:
             self._metadata_queue = None
-            self._show_selected_asset()
             return
         self._metadata_after_id = self.after(30, self._finish_metadata_poll, root)
 
@@ -1117,7 +1501,7 @@ class TagsTab(ttk.Frame):
             self._metadata_after_id = self.after(30, self._finish_metadata_poll, root)
             return
         self._metadata_queue = None
-        self._show_selected_asset()
+        # Passive checks leave the inspector alone; a refresh below re-renders it.
         if root != gui_theme.USER_LIBRARY_PATH:
             self._metadata_baseline = None
             self._metadata_candidate = None
@@ -1128,18 +1512,20 @@ class TagsTab(ttk.Frame):
             self._set_status(f"Live-tag sync failed: {error}")
         elif state == "pending":
             self._metadata_candidate = snapshot
-            self._set_freshness("Live metadata differs / not yet checked; waiting for a stable second probe.")
+            self._set_freshness("Live tags may have changed; checking again before updating.")
         else:
             self._metadata_baseline = snapshot
             self._metadata_candidate = None
             self._last_metadata_sync = datetime.datetime.now().strftime("%H:%M:%S")
             if state == "refreshed":
+                self._invalidate_discovery_cache()
                 self._tag_suggestions_revision += 1
+                self._invalidate_related_results()
                 self._safe_render_results()
                 self._static_counts.clear()
                 self._request_sidebar_load(root)
             self._set_freshness(
-                "Manual Live metadata checked. New / deleted audio still requires Rescan."
+                "Manual Live tags checked. Use Rescan library to find new or removed sounds."
                 if self.monitor_live_var.get() else "Final metadata check finished; monitoring is paused."
             )
         self._metadata_after_id = self.after(5000, self._poll_live_metadata)
@@ -1167,8 +1553,11 @@ class TagsTab(ttk.Frame):
             return
         self._refresh_running = True
         self.rescan_button.configure(state="disabled")
-        self._set_status("Scanning the library for sounds...")
-        self._set_freshness("Scanning audio and manual Live metadata...")
+        self._set_status("Finding sounds and checking Live tags…")
+        self._set_freshness(
+            "Finding sounds and checking their Live tags. Large libraries may take a while; "
+            "audio and tags are not changed."
+        )
         try:
             thread = gui_theme.start_background_job(
                 self, lambda: self._discover_then_refresh(library_root), lease=lease,
@@ -1206,6 +1595,7 @@ class TagsTab(ttk.Frame):
         return (
             self._refresh_running or self._sidebar_loading
             or self._metadata_queue is not None or self._live_refresh_queue is not None
+            or self._catalog_queue is not None
         )
 
     def _request_sidebar_load(self, library_root):
@@ -1214,11 +1604,8 @@ class TagsTab(ttk.Frame):
         active_collection = self._active_collection
         favorites_only = self.favorites_only
         search_text = self.search_var.get()
-        collection_query = {
-            "Loops": "type:loop", "One-shots": "type:one-shot",
-            "MIDI": "type:midi"
-        }.get(active_collection, "")
-        scoped_search = f"{search_text} {collection_query}".strip()
+        scoped_search = self._browser_search(search_text, active_collection)
+        exclude_path = self.__dict__.get("_related_example")
         if self._sidebar_loading:
             return
         self._sidebar_loading = True
@@ -1226,18 +1613,18 @@ class TagsTab(ttk.Frame):
             target=self._load_sidebar_then_apply,
             args=(
                 library_root, active_collection, favorites_only,
-                scoped_search, generation
+                scoped_search, generation, exclude_path
             ),
             daemon=True
         ).start()
 
     def _load_sidebar_then_apply(
         self, library_root, active_collection, favorites_only,
-        search_text, generation
+        search_text, generation, exclude_path=None
     ):
         try:
             sidebar_data = self._load_sidebar_data(
-                library_root, active_collection, favorites_only, search_text
+                library_root, active_collection, favorites_only, search_text, exclude_path
             )
         except (
             OSError, ValueError, KeyError, TypeError, tk.TclError,
@@ -1260,11 +1647,10 @@ class TagsTab(ttk.Frame):
             {"Loops": "type:loop", "One-shots": "type:one-shot",
              "MIDI": "type:midi"}.get(self._active_collection, ""),
             self.favorites_only,
-            (
-                f"{self.search_var.get()} "
-                f"{ {'Loops': 'type:loop', 'One-shots': 'type:one-shot', 'MIDI': 'type:midi'}.get(self._active_collection, '')}"
-            ).strip(),
+            self._browser_search(self.search_var.get(), self._active_collection),
         )
+        if self.__dict__.get("_related_example") is not None:
+            current_scope += (self._related_example,)
         if sidebar_data["tag_scope"] != current_scope:
             self._request_sidebar_load(gui_theme.USER_LIBRARY_PATH)
             return
@@ -1278,7 +1664,7 @@ class TagsTab(ttk.Frame):
         self._safe_render_results()
 
     def _load_sidebar_data(
-        self, library_root, active_collection, favorites_only, search_text=""
+        self, library_root, active_collection, favorites_only, search_text="", exclude_path=None
     ):
         """Loads only the bounded sidebar data needed by the browser."""
         collection_queries = {
@@ -1291,6 +1677,8 @@ class TagsTab(ttk.Frame):
             favorites_only,
             search_text,
         )
+        if exclude_path is not None:
+            tag_scope += (exclude_path,)
         cache = self.__dict__.setdefault("_static_counts", {})
         static_counts = cache.get(library_root)
         default_scope = tag_scope == ("", False, "")
@@ -1327,7 +1715,8 @@ class TagsTab(ttk.Frame):
         tags = sorter_engine.list_indexed_tags(
             library_root,
             search_text=search_text,
-            favorites_only=tag_scope[1]
+            favorites_only=tag_scope[1],
+            **({"exclude_path": exclude_path} if exclude_path is not None else {}),
         )
         if default_scope:
             sorter_engine.save_sidebar_snapshot(
@@ -1342,20 +1731,21 @@ class TagsTab(ttk.Frame):
 
     def _finish_refresh(self, discovered, error, sidebar_data=None):
         self._refresh_running = False
+        self._invalidate_discovery_cache()
         self.rescan_button.configure(state="normal")
         self.__dict__.setdefault("_static_counts", {}).clear()
         self.filter_button.configure(state="normal")
         if error:
             self._set_freshness(f"Scan failed; cached results may be stale: {error}")
-            self._set_status(f"Refresh failed: {error}")
-            messagebox.showerror("Refresh Failed", str(error))
+            self._set_status(f"Scan failed: {error}")
+            messagebox.showerror("Scan failed", str(error))
             return
         self._last_full_scan = datetime.datetime.now().strftime("%H:%M:%S")
         self._metadata_baseline = None
         self._metadata_candidate = None
-        self._set_freshness("Full scan complete; manual Live tags read.")
+        self._set_freshness("Library scan complete; Live tags checked.")
         self._set_status(
-            f"Refresh complete. Found {discovered:,} sounds in the User Library."
+            f"Scan complete. Found {discovered:,} sound{'s' if discovered != 1 else ''}."
         )
         if sidebar_data is not None:
             self._cached_total_count = sidebar_data["total_count"]
@@ -1367,8 +1757,96 @@ class TagsTab(ttk.Frame):
             self._sidebar_loaded = False
         self._page_index = 0
         self._render_results(refresh_sidebar=sidebar_data is None)
+        if self._has_loaded:
+            self._check_durations()
+            self._refresh_live_catalog(automatic=True)
+        self._fingerprint_after_scan()
 
-    def _count_browser_results(self, library_root, search_text):
+    def _fingerprint_after_scan(self):
+        if getattr(self.winfo_toplevel(), "_closing", False):
+            return
+        sound_match_dialog.fingerprint_automatically(self)
+        self._show_fingerprinting()
+
+    def _fingerprint_action(self):
+        sound_match_dialog.fingerprint_action(self, self._fingerprint_action_state)
+        self._show_fingerprinting()
+
+    def _show_fingerprinting(self, _event=None):
+        """Show what automatic fingerprinting is doing; marks refresh when a run finishes."""
+        if self._fingerprint_after is not None:
+            try:
+                self.after_cancel(self._fingerprint_after)
+            except tk.TclError:
+                pass
+            self._fingerprint_after = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        line, action, busy = sound_match_dialog.fingerprint_summary()
+        job = sound_match_dialog.active_job()
+        if self._fingerprint_busy and not busy:
+            self._render_results(load_sidebar=False)
+        self._fingerprint_busy = busy
+        self._fingerprint_action_state = action
+        if line is None:
+            self.fingerprint_progress.stop()
+            self.fingerprint_row.pack_forget()
+            return
+        if self.fingerprint_text.get() != line:
+            self.fingerprint_text.set(line)
+        label = sound_match_dialog.FINGERPRINT_ACTIONS.get(action) if action else None
+        if action == "idle":
+            label = None
+        if label is None:
+            self.fingerprint_button.pack_forget()
+        else:
+            self.fingerprint_button.configure(text=label, state="normal")
+            if not self.fingerprint_button.winfo_manager():
+                self.fingerprint_button.pack(side="right", padx=(8, 0), before=self.fingerprint_label)
+        counts = job.counts() if busy and job is not None else None
+        download = busy and job is not None and job.kind == "download" and job.last
+        if busy:
+            if counts is not None or download:
+                done, total = counts if counts is not None else job.last
+                if self.fingerprint_progress.cget("mode") != "determinate":
+                    self.fingerprint_progress.stop()
+                    self.fingerprint_progress.configure(mode="determinate")
+                self.fingerprint_progress.configure(maximum=max(1, total), value=done)
+            elif self.fingerprint_progress.cget("mode") != "indeterminate":
+                self.fingerprint_progress.configure(mode="indeterminate")
+                self.fingerprint_progress.start(40)
+            if not self.fingerprint_progress.winfo_manager():
+                self.fingerprint_progress.pack(side="left", padx=(0, 8), before=self.fingerprint_label)
+        else:
+            self.fingerprint_progress.stop()
+            self.fingerprint_progress.pack_forget()
+        if not self.fingerprint_row.winfo_manager():
+            self.fingerprint_row.pack(fill="x", pady=(3, 0))
+        if busy:
+            self._fingerprint_after = self.after(500, self._show_fingerprinting)
+
+    def _check_durations(self):
+        root = gui_theme.USER_LIBRARY_PATH
+        self.duration_check.start(
+            lambda root=root: sorter_engine.list_indexed_assets(
+                library_root=root, limit=-1, paths_only=True,
+            )
+        )
+
+    def _durations_ready(self, _durations):
+        self._invalidate_related_results()
+        self._render_results(load_sidebar=False)
+
+    def _durations_updated(self, durations):
+        for item, path in self._asset_paths.items():
+            if path in durations:
+                self.asset_tree.set(item, "Length", format_duration(durations[path]))
+
+    def _count_query(self, library_root, search_text):
+        """Returns count_indexed_assets arguments, or None when the loaded total applies."""
         if (
             self._sidebar_loaded
             and self._active_collection == "All sounds"
@@ -1376,11 +1854,74 @@ class TagsTab(ttk.Frame):
             and not self.active_tag_filter
             and not search_text
         ):
-            return self._cached_total_count
-        return sorter_engine.count_indexed_assets(
-            library_root, search_text, self.active_tag_filter,
-            self.favorites_only
+            return None
+        return (
+            (library_root, search_text, self.active_tag_filter, self.favorites_only),
+            ({"exclude_path": self._related_example}
+             if self.__dict__.get("_related_example") is not None else {}),
         )
+
+    def _count_browser_results(self, library_root, search_text):
+        query = self._count_query(library_root, search_text)
+        if query is None:
+            return self._cached_total_count
+        args, kwargs = query
+        return sorter_engine.count_indexed_assets(*args, **kwargs)
+
+    def _set_total_label(self, counting=False, lower_bound=False):
+        shown = f"{self._filtered_count:,}{'+' if counting or lower_bound else ''}"
+        text = f"Showing {shown} results"
+        if self._sidebar_loaded:
+            text += f" (library total: {self._cached_total_count:,})"
+        if counting:
+            text += " - counting matches…"
+        self.total_label.configure(text=text)
+
+    def _request_result_count(self, library_root, search_text):
+        """Counts large result sets in the background so page changes stay responsive."""
+        self._count_generation = self.__dict__.get("_count_generation", 0) + 1
+        query = self._count_query(library_root, search_text)
+        if query is None:
+            self._filtered_count = self._cached_total_count
+            self._set_total_label()
+            return
+        key = (query[0], tuple(sorted(query[1].items())), tuple(sorter_engine._index_fingerprint() or ()))
+        cache = self.__dict__.setdefault("_count_cache", {})
+        if key in cache:
+            self._filtered_count = cache[key]
+            self._set_total_label()
+            return
+        self._set_total_label(counting=True)
+        generation = self._count_generation
+        results = queue.Queue()
+
+        def worker():
+            try:
+                results.put(sorter_engine.count_indexed_assets(*query[0], **query[1]))
+            except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+                results.put(error)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.after(30, self._finish_result_count, results, generation, key)
+
+    def _finish_result_count(self, results, generation, key):
+        try:
+            count = results.get_nowait()
+        except queue.Empty:
+            self.after(30, self._finish_result_count, results, generation, key)
+            return
+        if generation != self.__dict__.get("_count_generation"):
+            return
+        if isinstance(count, Exception):
+            # Keep the lower bound already shown; counts never block browsing.
+            self._set_total_label(lower_bound=True)
+            return
+        cache = self.__dict__.setdefault("_count_cache", {})
+        if len(cache) > 64:
+            cache.clear()
+        cache[key] = count
+        self._filtered_count = count
+        self._set_total_label()
 
     @performance_log.timed("library_page_render", lambda result, self, *args, **kwargs: {
         "page": self._page_index + 1,
@@ -1390,8 +1931,16 @@ class TagsTab(ttk.Frame):
         "favorites_only": self.favorites_only,
     })
     def _render_results(self, refresh_sidebar=False, load_sidebar=True):
+        # Any pending background count belongs to the previous view.
+        self._count_generation = self.__dict__.get("_count_generation", 0) + 1
         if refresh_sidebar:
+            self._invalidate_discovery_cache()
             self._tag_suggestions_revision += 1
+            self._invalidate_related_results()
+        if (self.__dict__.get("_related_example") is not None
+                and self._related_library_root != gui_theme.USER_LIBRARY_PATH):
+            self._reset_related()
+            self._set_status("Related search cleared because the library location changed.")
         self._refresh_filter_chips()
         self._capture_page_selection()
         scope = self._current_selection_scope()
@@ -1409,11 +1958,10 @@ class TagsTab(ttk.Frame):
         tag_scope = (
             collection_queries.get(self._active_collection, ""),
             self.favorites_only,
-            (
-                f"{self.search_var.get()} "
-                f"{collection_queries.get(self._active_collection, '')}"
-            ).strip(),
+            self._browser_search(self.search_var.get(), self._active_collection),
         )
+        if self.__dict__.get("_related_example") is not None:
+            tag_scope += (self._related_example,)
         if refresh_sidebar:
             self.__dict__.setdefault("_static_counts", {}).clear()
         if load_sidebar and (
@@ -1432,22 +1980,40 @@ class TagsTab(ttk.Frame):
                 self._updating_browser_filters = False
         else:
             self._set_collection_selection()
-        collection_queries = {
-            "Loops": "type:loop",
-            "One-shots": "type:one-shot",
-            "MIDI": "type:midi",
-        }
-        search_text = self.search_var.get()
-        if self._active_collection in collection_queries:
-            search_text = (
-                f"{search_text} {collection_queries[self._active_collection]}"
-            ).strip()
-        with performance_log.measure_phase("page_query"):
-            records = sorter_engine.list_indexed_assets(
-                search_text, self.active_tag_filter, self.favorites_only,
-                limit=self._page_size + 1, offset=self._page_index * self._page_size,
-                library_root=library_root
+        search_text = self._browser_search(self.search_var.get(), self._active_collection)
+        related_count = None
+        if self.__dict__.get("_related_example") is not None:
+            key = (
+                scope, self._page_index, self._page_size, self._sort_column, self._sort_reverse,
+                self._related_epoch,
             )
+            if self._related_page_data is None or self._related_page_data[0] != key:
+                self._request_related_page(key, library_root, search_text)
+                return
+            _, records, related_count = self._related_page_data
+            self.related_progress.stop()
+            self.related_progress.pack_forget()
+            self.related_close.configure(text="Clear related")
+            example_name = os.path.basename(self._related_example)
+            if len(example_name) > 60:
+                example_name = example_name[:57] + "..."
+            self.related_text.set(
+                f"Related to {example_name}: matching any Live tag. "
+                "Select a sound to see shared tags. Tags were captured at search start; "
+                "cached Live data may be out of date."
+            )
+        else:
+            with performance_log.measure_phase("page_query"):
+                records = sorter_engine.list_indexed_assets(
+                    search_text, self.active_tag_filter, self.favorites_only,
+                    limit=self._page_size + 1, offset=self._page_index * self._page_size,
+                    library_root=library_root, sort_by=self._sort_column,
+                    sort_reverse=self._sort_reverse, include_durations=True,
+                )
+        if not records and self._page_index:
+            self._page_index = 0
+            self._render_results(load_sidebar=False)
+            return
         has_next_page = len(records) > self._page_size
         records = records[:self._page_size]
         self.page_label.configure(
@@ -1457,21 +2023,14 @@ class TagsTab(ttk.Frame):
             if records else "No sounds on this page"
         )
         self._filtered_count = self._page_index * self._page_size + len(records)
-        if has_next_page:
-            try:
-                with performance_log.measure_phase("count_query"):
-                    self._filtered_count = self._count_browser_results(
-                        library_root, search_text
-                    )
-            except (OSError, sorter_engine.sqlite3.Error):
-                pass
-        total_text = (
-            f"Showing {self._filtered_count:,} results"
-            if not self._sidebar_loaded else
-            f"Showing {self._filtered_count:,} results "
-            f"(library total: {self._cached_total_count:,})"
-        )
-        self.total_label.configure(text=total_text)
+        if related_count is not None:
+            self._filtered_count = related_count
+            self._set_total_label()
+        elif has_next_page:
+            with performance_log.measure_phase("count_query"):
+                self._request_result_count(library_root, search_text)
+        else:
+            self._set_total_label()
         self.previous_page_button.configure(
             state="normal" if self._page_index else "disabled"
         )
@@ -1482,6 +2041,7 @@ class TagsTab(ttk.Frame):
             self.asset_tree.delete(*self.asset_tree.get_children())
             self._asset_paths.clear()
             selected_items = []
+            fingerprinted = sound_match.fingerprinted_paths() if records else frozenset()
             for record in records:
                 folder = os.path.relpath(record["destination"], library_root)
                 if folder == ".":
@@ -1489,8 +2049,12 @@ class TagsTab(ttk.Frame):
                 item_id = self.asset_tree.insert(
                     "", "end",
                     values=(
-                        record["filename"], folder
-                    )
+                        record["filename"], format_duration(record["duration_seconds"]), folder
+                    ),
+                    **gui_theme.fingerprint_mark(
+                        self.asset_tree, record["path"], fingerprinted,
+                        any(gui_theme.is_favorite_tag(tag) for tag in record["tags"]),
+                    ),
                 )
                 self._asset_paths[item_id] = record["path"]
                 if record["path"] in selected_paths:
@@ -1498,13 +2062,122 @@ class TagsTab(ttk.Frame):
             if not records:
                 self.asset_tree.insert(
                     "", "end",
-                    values=("No matching sounds", "Try another filter")
+                    values=("No matching sounds", "", "Try another filter")
                 )
             elif selected_items:
                 self.asset_tree.selection_set(selected_items)
                 self.asset_tree.focus(selected_items[0])
         with performance_log.measure_phase("selected_details"):
             self._show_selected_asset()
+
+    def _request_related_page(self, key, library_root, search_text):
+        self.related_text.set(
+            "Finding shared Live tags… Stop search returns to the Library; "
+            "the current database check finishes in the background."
+        )
+        self.related_close.configure(text="Stop search")
+        if not self.related_progress.winfo_manager():
+            self.related_progress.pack(side="right", padx=4)
+            self.related_progress.start(40)
+        self.asset_tree.delete(*self.asset_tree.get_children())
+        self._asset_paths.clear()
+        self.asset_tree.insert("", "end", values=("Finding related sounds…", "", ""))
+        self.page_label.configure(text="Searching…")
+        self.total_label.configure(text="Finding related sounds…")
+        self.previous_page_button.configure(state="disabled")
+        self.next_page_button.configure(state="disabled")
+        self._show_selected_asset()
+        options = {
+            "search_text": search_text, "tag_filter": self.active_tag_filter,
+            "favorites_only": self.favorites_only, "library_root": library_root,
+            "exclude_path": self._related_example, "limit": self._page_size + 1,
+            "offset": self._page_index * self._page_size, "sort_by": self._sort_column,
+            "sort_reverse": self._sort_reverse, "include_durations": True,
+        }
+        request = (key, options)
+        if self._related_page_job is not None:
+            self._related_pending = None if key == self._related_job_key else request
+            return
+        self._start_related_page(request)
+
+    def _start_related_page(self, request):
+        key, options = request
+        results = queue.Queue()
+        self._related_page_job = results
+        self._related_job_key = key
+
+        def worker():
+            reported = False
+            try:
+                try:
+                    records = sorter_engine.list_indexed_assets(**options)
+                    count_options = {
+                        name: options[name] for name in (
+                            "library_root", "search_text", "tag_filter", "favorites_only", "exclude_path",
+                        )
+                    }
+                    count = sorter_engine.count_indexed_assets(**count_options)
+                except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+                    results.put((key, None, None, error))
+                else:
+                    results.put((key, records, count, None))
+                reported = True
+            finally:
+                if not reported:
+                    results.put((key, None, None, RuntimeError(
+                        f"Unexpected related search error: {sys.exc_info()[1]}"
+                    )))
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except (OSError, RuntimeError) as error:
+            results.put((key, None, None, error))
+        self.after(30, self._finish_related_page)
+
+    def _finish_related_page(self):
+        try:
+            key, records, count, error = self._related_page_job.get_nowait()
+        except queue.Empty:
+            self.after(30, self._finish_related_page)
+            return
+        self._related_page_job = None
+        self._related_job_key = None
+        pending, self._related_pending = self._related_pending, None
+        if pending is not None:
+            self._start_related_page(pending)
+            return
+        current = (
+            self._current_selection_scope(), self._page_index, self._page_size,
+            self._sort_column, self._sort_reverse, self._related_epoch,
+        )
+        if self._related_example is None:
+            return
+        if key != current:
+            self._safe_render_results()
+            return
+        if error is not None:
+            self._reset_related()
+            self._reload_filter_results()
+            messagebox.showerror("Find related sounds", str(error), parent=self.winfo_toplevel())
+            return
+        self._related_page_data = (key, records, count)
+        self._safe_render_results()
+
+    def _sort_assets(self, column):
+        sort_column = {
+            "#0": "fingerprint", "Filename": "filename", "Length": "duration", "Folder": "folder",
+        }[column]
+        self._sort_reverse = not self._sort_reverse if self._sort_column == sort_column else False
+        self._sort_column = sort_column
+        self._page_index = 0
+        for heading in ("Filename", "Length", "Folder"):
+            self.asset_tree.heading(
+                heading,
+                text=(f"{heading} {'v' if self._sort_reverse else '^'}"
+                      if heading == column else f"{heading} <>"),
+            )
+        gui_theme.fingerprint_heading(self.asset_tree, self._sort_reverse if column == "#0" else None)
+        self._render_results(load_sidebar=False)
 
     def _previous_page(self):
         if self._page_index:
@@ -1538,23 +2211,17 @@ class TagsTab(ttk.Frame):
     def _explain_tag_sources(self):
         show_notice(
             self.winfo_toplevel(), "Library tag sources",
-            "Live manual tags: exact assignments read from Ableton Folder Info .xmp sidecars "
-            "for sounds inside the configured User Library. Groups come from those assignments "
-            "(for example Sounds or Character); empty groups and unused vocabulary are not listed.\n\n"
-            "Generated tags: category: and name: labels derived by the manager, not Live tags.\n\n"
-            "Live tag editor: dropdown suggestions can include Live's stored vocabulary, "
-            "including unused tags. Use Tag suggestions source... to choose a database when more than "
-            "one is available. Suggestions do not assign tags or change manual-tag counts. "
-            "If a catalog keyword points to a missing or incomplete hierarchy, loading fails visibly "
-            "and the previous suggestions are retained instead of silently omitting that tag.\n\n"
-            "Ableton's automatic/factory tags, colored Collections, and its complete global tag "
-            "vocabulary are not imported by this sidecar workflow. Tags on external folders will "
-            "not appear unless the sounds are imported into the configured library.\n\n"
-            "Watch Live tags checks manual sidecars in the background while Library is visible. "
-            "Allow two stable probes; see the freshness line for pending checks or errors. "
-            "Rescan discovers new/deleted audio; Refresh selected rereads just those samples. "
-            "Group/source/Find controls browse the tag list only; "
-            "they do not change the sound selection or active sound filter."
+            "Live tags: the tags you added in Live, plus Live's automatic tags read from its catalog. "
+            "Use Reload tags from Live after changing automatic tags in Live. The catalog may miss some tags, "
+            "such as tags inherited from folders, and sounds outside your User Library are not included.\n\n"
+            "Edit Live tags… changes only the tags you added; automatic tags can be changed only in Live. "
+            "Its suggestions come from Live's tag list; use Change suggestion source… if you have more "
+            "than one Live database.\n\n"
+            "Generated tags (category: and name:) are made by this app from file names. "
+            "They are not Live tags.\n\n"
+            "Auto-check saved tag edits rereads tags saved with each sound while Library is open. Rescan library finds "
+            "new or deleted sounds. The tag list's group, source and Find controls only filter "
+            "that list; they don't change your sound selection or search."
         )
 
     def _schedule_tag_navigation(self, *_args):
@@ -1582,7 +2249,7 @@ class TagsTab(ttk.Frame):
         if self.tag_group_var.get() not in ("All groups", *groups):
             self.tag_group_var.set("All groups")
         self.tag_group_picker.configure(
-            state="readonly" if self.tag_source_var.get() in ("All tags", "Live manual tags") else "disabled"
+            state="readonly" if self.tag_source_var.get() in ("All tags", "Live tags") else "disabled"
         )
         source = self.tag_source_var.get()
         group = self.tag_group_var.get()
@@ -1590,7 +2257,7 @@ class TagsTab(ttk.Frame):
         rows = []
         for tag, count in tags:
             if tag.startswith(ableton_tags.CACHE_PREFIX):
-                kind = "Live manual tags"
+                kind = "Live tags"
                 label = tag[len(ableton_tags.CACHE_PREFIX):]
                 rank = 0
             elif tag.startswith(("category:", "name:")):
@@ -1599,19 +2266,19 @@ class TagsTab(ttk.Frame):
                 continue
             if source != "All tags" and source != kind:
                 continue
-            if source in ("All tags", "Live manual tags") and group != "All groups":
-                if kind != "Live manual tags" or label.split("|")[0] != group:
+            if source in ("All tags", "Live tags") and group != "All groups":
+                if kind == "Generated tags" or label.split("|")[0] != group:
                     continue
             if search and search not in label.casefold():
                 continue
-            display = f"Live: {label}" if kind == "Live manual tags" else label
+            display = f"Live: {label}" if kind == "Live tags" else label
             rows.append((rank, label.casefold(), tag, count, display))
         rows.sort(key=lambda row: (row[0], row[1], row[2]))
         self._tag_browser_rows = [(tag, count, display) for _rank, _label, tag, count, display in rows]
         live_count = sum(tag.startswith(ableton_tags.CACHE_PREFIX) for tag, _count in tags)
         self.tag_browser_status.configure(
-            text=f"{len(rows):,} tags; {live_count:,} manual Live.\n"
-            + ("No manual Live assignments in these results." if not live_count else "Counts follow search / collection.")
+            text=f"{len(rows):,} tags; {live_count:,} Live.\n"
+            "Counts follow search / collection; catalog tags may be out of date."
         )
         if not rows:
             self.tag_list.insert("end", NO_TAGS_LABEL)
@@ -1729,36 +2396,31 @@ class TagsTab(ttk.Frame):
             self._set_status(f"Browser update failed: {error}")
             messagebox.showerror("Library", str(error))
 
-    def _schedule_filter_refresh(self):
-        if self._filter_refresh_after_id is not None:
-            self.after_cancel(self._filter_refresh_after_id)
-        self._filter_refresh_after_id = self.after(50, self._run_filter_refresh)
-
-    def _run_filter_refresh(self):
-        self._filter_refresh_after_id = None
-        self.stop_sound()
-        try:
-            self._render_results()
-        except (
-            OSError, ValueError, KeyError, TypeError, tk.TclError,
-            sorter_engine.sqlite3.Error
-        ) as error:
-            self._set_status(f"Filter failed: {error}")
-            messagebox.showerror("Library", str(error))
-
     def _set_status(self, text):
         if self.status_label_ref:
             self.status_label_ref.config(
-                text=f" Application Status: {text}",
+                text=text,
                 fg=gui_theme.THEME["accent_gold"]
             )
 
     def _show_selected_asset(self, selection_summary=None):
         paths = sorted(self._selection_paths)
+        if len(paths) == 1:
+            self.playback_row.pack(fill="x", padx=10, pady=(8, 0), after=self._inspector_header)
+            self.waveform_canvas.pack(fill="x", padx=10, pady=(0, 6),
+                                      before=self.find_related_button.master)
+        else:
+            self.playback_row.pack_forget()
+            self.waveform_canvas.pack_forget()
+        self.related_waveform.select(paths if self._related_example is not None else ())
+        self.related_play_selected.configure(state="normal" if len(paths) == 1 else "disabled")
+        if len(paths) != 1:
+            self._auto_play.update((), True)
+            self.stop_sound()
         self.assigned_tags_text.configure(state="normal")
         self.assigned_tags_text.delete("1.0", "end")
         self.assigned_tags_text.insert(
-            "end", "Loading assigned tags..." if paths else "Select sounds to see their assigned tags."
+            "end", "Loading assigned tags…" if paths else "Select sounds to see their assigned tags."
         )
         self.assigned_tags_text.configure(state="disabled")
         off_page = len(self._selection_paths - set(self._asset_paths.values()))
@@ -1769,30 +2431,25 @@ class TagsTab(ttk.Frame):
         )
         state = "normal" if paths else "disabled"
         self._selection_buttons["Clear selection"].configure(state=state)
-        for action in ("Select page", "Select all matching"):
-            self._selection_buttons[action].configure(
-                state="normal" if self._asset_paths else "disabled"
-            )
-        for control in (
-            self.favorite_button, self.unfavorite_button
-        ):
-            control.configure(state=state)
-        live_state = (
-            "normal" if paths and self._live_refresh_queue is None and self._metadata_queue is None
-            and self._live_batch_dialog is None else "disabled"
+        self._selection_buttons["Select all matching"].configure(
+            state="normal" if self._asset_paths else "disabled"
         )
-        self.edit_live_tags_button.configure(state=live_state)
+        self._sound_actions_enabled = bool(paths)
+        self.find_related_button.configure(state="normal" if len(paths) == 1 else "disabled")
+        self._set_edit_live_tags_enabled(
+            bool(paths)
+            and self._live_refresh_queue is None
+            and self._live_batch_dialog is None
+        )
         try:
             if selection_summary is None and len(paths) > 500:
                 self.selected_asset_var.set(f"{len(paths):,} sounds selected")
                 self.selected_tags_var.set("Loading selection tags in the background. You can clear or change selection.")
-                for control in (
-                    self.favorite_button, self.unfavorite_button,
-                    self.play_button, self.autoplay_check, self.edit_live_tags_button
-                ):
-                    control.configure(state="disabled")
+                self.play_button.configure(state="disabled")
+                self._sound_actions_enabled = False
+                self._set_edit_live_tags_enabled(False)
                 self.stop_sound()
-                self._waveform_generation += 1
+                self.waveform.select(())
                 self.waveform_canvas.delete("all")
                 if self._selection_summary_queue is None:
                     results = queue.Queue()
@@ -1803,6 +2460,7 @@ class TagsTab(ttk.Frame):
                         try:
                             result = sorter_engine.summarize_asset_selection(paths)
                         except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+                            self._auto_play.update((), True)
                             results.put(error)
                         else:
                             results.put(result)
@@ -1813,9 +2471,30 @@ class TagsTab(ttk.Frame):
                 raise selection_summary
             summary = selection_summary if selection_summary is not None else sorter_engine.summarize_asset_selection(paths)
             lines = []
+            conflicts = summary.get("conflicting_live_counts", {})
+            if conflicts:
+                lines.append("May differ in Live: conflicting tag decisions")
+                lines.extend(
+                    f"{' > '.join(tag.split('|'))} ({count:,}/{len(paths):,})"
+                    for tag, count in sorted(conflicts.items())
+                )
+                lines.append("Review these tags in Live before removing or renaming them.")
+                lines.append("")
+            if self._related_example is not None and len(paths) == 1:
+                present = {
+                    tag.casefold(): tag for tag in summary["live_counts"]
+                    if tag not in conflicts
+                }
+                shared = [present[tag.casefold()] for tag in self._related_tags if tag.casefold() in present]
+                lines.append(f"Shared Live tags with {os.path.basename(self._related_example)}")
+                lines.extend(" > ".join(tag.split("|")) for tag in shared)
+                if not shared:
+                    lines.append("Tags changed since this search. Refresh and search again.")
+                lines.append("")
             for label, counts in (
                 ("Generated (search / classification)", summary["generated_counts"]),
-                ("Manual Live (shared with Ableton)", summary["live_counts"]),
+                ("Live tags (catalog snapshot may be out of date)", summary["live_counts"]),
+                ("Live Collections", summary["collection_counts"]),
             ):
                 lines.append(label)
                 lines.extend(
@@ -1833,12 +2512,10 @@ class TagsTab(ttk.Frame):
             )
             self.assigned_tags_text.configure(state="disabled")
         except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
-            for control in (
-                self.favorite_button,
-                self.unfavorite_button, self.play_button,
-                self.edit_live_tags_button
-            ):
+            for control in (self.play_button, self.find_related_button):
                 control.configure(state="disabled")
+            self._sound_actions_enabled = False
+            self._set_edit_live_tags_enabled(False)
             self.selected_asset_var.set("Selection is out of date")
             self.selected_tags_var.set("Clear selection or rescan the Library before editing.")
             self.assigned_tags_text.configure(state="normal")
@@ -1848,8 +2525,7 @@ class TagsTab(ttk.Frame):
             self._set_status(f"Live tag summary unavailable: {error}")
             return
         self.play_button.configure(state="normal" if len(paths) == 1 else "disabled")
-        self.autoplay_check.configure(state="disabled")
-        self._waveform_generation += 1
+        self.waveform.select(())
         self.waveform_canvas.delete("all")
         if not paths:
             self.selected_asset_var.set("No sound selected")
@@ -1857,40 +2533,30 @@ class TagsTab(ttk.Frame):
                 "Select a sound to inspect it.\n"
                 "Shift/Ctrl (Command on Mac): select several."
             )
-            self.favorite_button.configure(text="Favorite selected")
             return
         if len(paths) > 1:
             self.stop_sound()
             self.selected_asset_var.set(f"{len(paths):,} sounds selected")
             self.selected_tags_var.set(
-                "Tag and favorite actions apply to every selected sound. "
+                "Right-click for tags, Favorites, or quarantine. Actions apply to every selected sound. "
                 "Playback is available for a single sound."
             )
-            self.favorite_button.configure(text="Favorite selected")
             return
         path = paths[0]
         record = sorter_engine.get_indexed_asset(path)
         if record is None:
+            self._auto_play.update((), True)
             self.selected_asset_var.set("No sound selected")
             self.selected_tags_var.set("The selected sound is no longer indexed.")
-            self.favorite_button.configure(text="☆ Favorite")
             return
         self.selected_asset_var.set(record["filename"])
         folder = os.path.relpath(os.path.dirname(path), gui_theme.USER_LIBRARY_PATH)
         self.selected_tags_var.set(
             f"Folder: {'User Library' if folder == '.' else folder}"
         )
-        self.favorite_button.configure(
-            text="★ Favorite" if "favorite" in record["tags"] else "☆ Favorite"
-        )
         self._draw_waveform(path)
         is_midi = os.path.splitext(path)[1].lower() in (".mid", ".midi")
-        self.autoplay_check.configure(state="disabled" if is_midi else "normal")
-        if self.autoplay_var.get() and not is_midi:
-            try:
-                self._play_sound(path)
-            except (OSError, ValueError):
-                pass
+        self._autoplay_selection(() if is_midi else (path,))
 
     def _finish_selection_summary(self, paths, revision, scope):
         if self._selection_summary_queue is None:
@@ -1911,43 +2577,16 @@ class TagsTab(ttk.Frame):
         self._show_selected_asset(selection_summary=summary)
 
     def _draw_waveform(self, path):
-        canvas = self.waveform_canvas
-        canvas.delete("all")
-        self._waveform_generation += 1
-        generation = self._waveform_generation
-        if os.path.splitext(path)[1].lower() != ".wav":
-            canvas.create_text(8, 25, anchor="w", fill=gui_theme.THEME["fg_muted"],
-                               text="Waveform preview is available for WAV files.")
-            return
-        canvas.create_text(8, 25, anchor="w", fill=gui_theme.THEME["fg_muted"], text="Reading waveform…")
-        buckets = max(100, canvas.winfo_width() or 600)
+        self.waveform.select((path,))
 
-        def worker():
-            peaks = _wav_peaks(path, buckets)
-            try:
-                self.after(0, lambda: self._finish_waveform(generation, peaks))
-            except (RuntimeError, tk.TclError):
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_waveform(self, generation, peaks):
-        if generation != self._waveform_generation:
-            return
-        canvas = self.waveform_canvas
-        canvas.delete("all")
-        height = int(canvas["height"])
-        mid = height / 2
-        if not peaks:
-            canvas.create_text(8, mid, anchor="w", fill=gui_theme.THEME["fg_muted"],
-                               text="Waveform not available for this file.")
-            return
-        canvas.create_line(0, mid, len(peaks), mid, fill=gui_theme.THEME["border"])
-        for x, (low, high) in enumerate(peaks):
-            canvas.create_line(
-                x, mid - high * (mid - 2), x, mid - low * (mid - 2) + 1,
-                fill=gui_theme.THEME["accent_neon"]
-            )
+    def _seek_waveform(self, path, seconds):
+        self._audio_preview.set_status_handler(self._set_status)
+        try:
+            self._audio_preview.seek(path, seconds)
+        except (OSError, ValueError) as error:
+            self._set_status(f"Could not play from that point: {error}")
+        else:
+            self._set_status(f"Playing from {format_duration(seconds)}.")
 
     def toggle_selected_favorite(self):
         try:
@@ -1963,11 +2602,11 @@ class TagsTab(ttk.Frame):
                 return
             if self.status_label_ref:
                 self.status_label_ref.config(
-                    text=" Application Status: Favorite updated.",
+                    text="Live Favorites updated.",
                     fg=gui_theme.THEME["accent_neon"]
                 )
         except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
-            messagebox.showerror("Favorite Update Failed", str(error))
+            messagebox.showerror("Live Favorites Update Failed", str(error))
 
     def _selected_path(self):
         paths = self._selected_paths()
@@ -1985,7 +2624,8 @@ class TagsTab(ttk.Frame):
     def _current_selection_scope(self):
         return (
             gui_theme.USER_LIBRARY_PATH, self.search_var.get(),
-            self.active_tag_filter, self.favorites_only, self._active_collection
+            self.active_tag_filter, self.favorites_only, self._active_collection,
+            self.__dict__.get("_related_example"),
         )
 
     def _capture_page_selection(self):
@@ -2000,17 +2640,17 @@ class TagsTab(ttk.Frame):
             self._selection_revision += 1
 
     def _page_selection_changed(self, _event=None):
-        revision = self._selection_revision
         self._capture_page_selection()
-        if revision != self._selection_revision:
-            self._show_selected_asset()
+        self._show_selected_asset()
 
-    def _select_page(self):
-        items = tuple(self._asset_paths)
-        if set(self.asset_tree.selection()) == set(items):
-            return
-        self.asset_tree.selection_set(items)
-        self._page_selection_changed()
+    def _place_dialog(self, dialog, width, height):
+        """Place a child dialog near the Library window and keep it on screen."""
+        parent = self.winfo_toplevel()
+        dialog.geometry(f"{width}x{height}")
+        gui_theme.configure_window_owner(dialog, parent)
+        gui_theme.center_window(dialog, parent)
+        dialog.lift()
+        dialog.focus_force()
 
     def _clear_selection(self):
         self._selection_paths.clear()
@@ -2018,22 +2658,34 @@ class TagsTab(ttk.Frame):
         self.asset_tree.selection_remove(self.asset_tree.selection())
         self._show_selected_asset()
 
+    def _discard_selection(self, paths):
+        self._capture_page_selection()
+        discarded = set(paths)
+        if not discarded:
+            return
+        self._selection_paths.difference_update(discarded)
+        self._selection_revision += 1
+        self.asset_tree.selection_remove(tuple(
+            item for item in self.asset_tree.selection()
+            if self._asset_paths.get(item) in discarded
+        ))
+
     def _select_all_matching(self):
         if self._select_all_queue is not None:
             return
         self._capture_page_selection()
         scope = self._current_selection_scope()
         revision = self._selection_revision
-        root, search, tag, favorites, collection = scope
-        type_query = {"Loops": "type:loop", "One-shots": "type:one-shot", "MIDI": "type:midi"}
-        search = f"{search} {type_query.get(collection, '')}".strip()
+        root, search, tag, favorites, collection, exclude_path = scope
+        search = self._browser_search(search, collection)
         results = queue.Queue()
         self._select_all_queue = results
-        self._set_status("Capturing all matching sounds for selection...")
+        self._set_status("Capturing all matching sounds for selection…")
         def worker():
             try:
                 paths = sorter_engine.list_indexed_assets(
-                    search, tag, favorites, library_root=root, limit=-1, paths_only=True
+                    search, tag, favorites, library_root=root, limit=-1, paths_only=True,
+                    **({"exclude_path": exclude_path} if exclude_path is not None else {}),
                 )
             except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
                 results.put((None, error))
@@ -2065,35 +2717,197 @@ class TagsTab(ttk.Frame):
         self._show_selected_asset()
         self._set_status(f"Captured {len(paths):,} matching sounds. Changing filters clears selection.")
 
+    def _move_selected_to_quarantine(self, paths=None):
+        if self._quarantine_pending:
+            return
+        try:
+            paths = tuple(self._selected_paths()) if paths is None else tuple(paths)
+            if not paths:
+                raise ValueError("Select one or more sounds first.")
+        except ValueError as error:
+            show_notice(self.winfo_toplevel(), "Move to quarantine", str(error))
+            return
+        organizer = getattr(self.winfo_toplevel(), "organize_panel", None)
+        if organizer is None:
+            messagebox.showerror(
+                "Move to quarantine", "The quarantine workflow is unavailable. Reopen the application.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+        self.stop_sound()
+        self._quarantine_pending = True
+
+        def status(message):
+            if self.winfo_exists():
+                self._set_status(message)
+
+        def complete(moved_paths, message):
+            self._quarantine_pending = False
+            if self.winfo_exists():
+                self._discard_selection(moved_paths)
+                self.invalidate_library()
+                self._show_selected_asset()
+                status(message)
+
+        if not organizer.open_bloat_cleanup(
+            paths=paths, dialog_parent=self.winfo_toplevel(), on_complete=complete, on_status=status,
+        ):
+            self._quarantine_pending = False
+            self._show_selected_asset()
+            status("Quarantine preview did not start. Your selection is unchanged.")
+
+    def _open_bloat_cleanup(self):
+        try:
+            paths = self._selected_paths()
+            chooser_options = {
+                "parent": self,
+                "title": "Choose an archive folder",
+            }
+            last_cold_storage = sorter_engine.BLOAT_COLD_STORAGE_PATH
+            if last_cold_storage and os.path.isdir(last_cold_storage):
+                chooser_options["initialdir"] = last_cold_storage
+            cold_storage = filedialog.askdirectory(**chooser_options)
+            if not cold_storage:
+                return
+            try:
+                sorter_engine.set_bloat_cold_storage_path(cold_storage)
+            except (OSError, ValueError) as error:
+                messagebox.showwarning(
+                    "Folder preference not saved",
+                    "The selected folder will be used this time, but could not be remembered:\n"
+                    + str(error),
+                    parent=self,
+                )
+            plan = sorter_engine.plan_bloat_cleanup(
+                paths, cold_storage, library_root=gui_theme.USER_LIBRARY_PATH,
+                include_favorites=False,
+                include_live_tagged=False,
+            )
+            entries = plan["entries"]
+            skipped = plan["skipped"]
+            preview = (
+                f"Ready to move {len(entries):,} sound(s) to:\n{cold_storage}\n\n"
+                f"Need attention before moving: {len(skipped):,}\n"
+                "Live Favorites and manually Live-tagged sounds are excluded. "
+                "Ableton Live Collections are not checked.\n"
+                "Files will be moved, not deleted. Existing Live sidecars, app tags, "
+                "and undo/recovery records are preserved."
+            )
+            preview += gui_theme.quarantine_replacement_note(entries)
+            if skipped:
+                preview += "\n\nItems needing attention:\n" + "\n".join(
+                    f"- {item['source']}: {item['reason']}" for item in skipped[:5]
+                )
+            if not entries:
+                show_notice(
+                    self.winfo_toplevel(), "Archive preview", preview,
+                    heading="Nothing is ready to move",
+                )
+                return
+            if not ask_confirm(
+                self.winfo_toplevel(), "Review quarantine preview", preview,
+                "Replace & move approved sounds"
+                if any("previous_destination" in entry for entry in entries) else "Move approved sounds",
+            ):
+                return
+            lease = gui_theme.claim_library_job(self, "Archive cleanup")
+            if lease is None:
+                return
+            self._bloat_cleanup_queue = queue.Queue()
+            self._set_status("Moving approved sounds to the archive folder…")
+            def work():
+                try:
+                    result = sorter_engine.apply_bloat_cleanup(plan)
+                except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+                    self._bloat_cleanup_queue.put((None, error))
+                else:
+                    self._bloat_cleanup_queue.put((result, None))
+            gui_theme.start_background_job(
+                self, work, lease=lease, release_lease=True,
+            )
+            self.after(30, self._finish_bloat_cleanup)
+        except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
+            messagebox.showerror("Archive move", str(error))
+
+    def _finish_bloat_cleanup(self):
+        if self._bloat_cleanup_queue is None:
+            return
+        try:
+            result, error = self._bloat_cleanup_queue.get_nowait()
+        except queue.Empty:
+            self.after(30, self._finish_bloat_cleanup)
+            return
+        self._bloat_cleanup_queue = None
+        if error is not None:
+            self.invalidate_library()
+            self.winfo_toplevel().event_generate("<<LibraryChanged>>", when="tail")
+            messagebox.showerror(
+                "Archive move failed",
+                f"{error}\n\nSome sounds may have moved before the error. "
+                "Review the Library and History / Recovery.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+        self._discard_selection(result["moved_paths"])
+        self.invalidate_library()
+        if result["moved"]:
+            self.winfo_toplevel().event_generate("<<LibraryChanged>>", when="tail")
+        moved = result["moved"]
+        details = f"Moved {moved:,} sound(s) to the archive folder."
+        if result.get("replaced"):
+            details += (
+                f"\n\nReplaced {result['replaced']:,} existing quarantine file(s). "
+                "Their previous versions are saved in Previous versions."
+            )
+        if result["cancelled"]:
+            details += "\n\nStopped before all approved sounds were processed."
+        if result["errors"]:
+            details += "\n\nReview needed:\n" + "\n".join(result["errors"][:8])
+        self._set_status(details.replace("\n", " "))
+        if result["log_path"]:
+            details += "\n\n" + undo_hint("moves")
+        show_notice(
+            self.winfo_toplevel(), "Archive move complete", details,
+            heading="Cleanup complete" if not result["errors"] and not result["cancelled"] else "Cleanup needs review",
+        )
 
     def bulk_remove_favorite(self):
         try:
             self._update_selected_tag("favorite", remove=True)
         except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
-            messagebox.showerror("Favorite Update Failed", str(error))
+            messagebox.showerror("Live Favorites Update Failed", str(error))
 
     def _update_selected_tag(self, tag, remove=False):
         paths = self._selected_paths()
         normalized_tag = tag.strip().lower()
         if normalized_tag != "favorite":
             raise ValueError("App-only tags have been removed. Use Edit Live tags instead.")
+        return self._update_favorites(paths, remove=remove)
+
+    def _update_favorites(self, paths, *, remove=False, parent=None):
+        paths = tuple(paths)
+        if not paths:
+            raise ValueError("Select one or more sounds first.")
         off_page = len(set(paths) - set(self._asset_paths.values()))
-        if off_page and not ask_confirm(
+        if parent is None and off_page and not ask_confirm(
             self.winfo_toplevel(), "Update captured selection",
             f"{'Remove' if remove else 'Apply'} favorite "
             f"for {len(paths):,} selected sounds, including {off_page:,} off the current page.\n"
-            "This changes favorites only, not Live tags.",
+            "This changes membership in Live's red Favorites Collection, not Live keyword tags.",
             "Update selected"
         ):
             return False
-        lease = gui_theme.claim_library_job(self, "Favorite update")
+        lease = gui_theme.claim_library_job(parent or self, "Favorite update")
         if lease is None:
             return False
         with lease:
-            sorter_engine.bulk_update_asset_tags(paths, normalized_tag, remove=remove)
+            sorter_engine.bulk_update_asset_tags(paths, "favorite", remove=remove)
+        if remove and (self.favorites_only or self.active_tag_filter == "favorite"):
+            self._discard_selection(paths)
         self._render_results(refresh_sidebar=True)
+        self.winfo_toplevel().event_generate("<<LibraryChanged>>", when="tail")
         self._set_status(
-            f"Tag '{normalized_tag}' {'removed from' if remove else 'applied to'} "
+            f"{'Removed from' if remove else 'Added to'} Live Favorites for "
             f"{len(paths):,} sound{'s' if len(paths) != 1 else ''}."
         )
         return True
@@ -2105,231 +2919,21 @@ class TagsTab(ttk.Frame):
             messagebox.showerror("Play Sound", str(error))
 
     def _play_sound(self, path):
-        if not os.path.isfile(path):
-            raise OSError("The sound file could not be found.")
-        extension = os.path.splitext(path)[1].lower()
-        if extension not in SUPPORTED_AUDIO_EXTENSIONS:
-            raise OSError(
-                f"{extension or 'This file type'} is not an audio file that can be previewed."
-            )
+        self._audio_preview.set_status_handler(self._set_status)
+        if self._audio_preview.play(path):
+            self._set_status("Playback opened in your default player; stop it there.")
+
+    def _autoplay_selection(self, paths):
+        self._audio_preview.set_status_handler(self._set_status)
         try:
-            self.stop_sound()
-            if platform.system() == "Windows":
-                if extension == ".wav":
-                    import winsound
-                    winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
-                else:
-                    self._launch_broad_format_player(path)
-            elif platform.system() == "Darwin":
-                player = shutil.which("afplay")
-                if player:
-                    self._audio_process = subprocess.Popen([player, path])
-                else:
-                    self._launch_broad_format_player(path)
-            else:
-                player = shutil.which("paplay") or shutil.which("aplay")
-                if player:
-                    self._audio_process = subprocess.Popen([player, path])
-                else:
-                    self._launch_broad_format_player(path)
-            self._audio_path = path
-        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-            raise OSError(f"Could not play the sound: {error}") from error
-
-    def _launch_broad_format_player(self, path):
-        """Use a broad decoder when installed, otherwise the OS file association."""
-        vlc = shutil.which("vlc") or shutil.which("vlc.exe")
-        ffplay = shutil.which("ffplay") or shutil.which("ffplay.exe")
-        mpv = shutil.which("mpv") or shutil.which("mpv.exe")
-        if vlc:
-            self._audio_process = subprocess.Popen(
-                [vlc, "--intf", "dummy", "--play-and-exit", "--no-video", path]
-            )
-        elif ffplay:
-            self._audio_process = subprocess.Popen(
-                [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet", path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-        elif mpv:
-            self._audio_process = subprocess.Popen(
-                [mpv, "--no-video", "--really-quiet", "--keep-open=no", path]
-            )
+            path = self._auto_play.update(paths, True)
+        except (OSError, ValueError) as error:
+            self._set_status(autoplay_error_message(error))
         else:
-            self._open_with_default_player(path)
-
-    def _open_with_default_player(self, path):
-        """Open the file with the OS association without blocking the UI thread."""
-        def launch():
-            try:
-                if platform.system() == "Windows":
-                    os.startfile(path)
-                elif platform.system() == "Darwin":
-                    subprocess.Popen(["open", path])
-                else:
-                    opener = shutil.which("xdg-open")
-                    if opener:
-                        subprocess.Popen([opener, path])
-            except OSError:
-                pass
-
-        if platform.system() not in ("Windows", "Darwin") and not shutil.which("xdg-open"):
-            raise OSError("No compatible audio player was found. Install a player or xdg-open.")
-        threading.Thread(target=launch, daemon=True).start()
+            if path:
+                self._set_status("Playing sound. Click the waveform to play from another point.")
 
     def stop_sound(self):
-        if platform.system() == "Windows":
-            try:
-                import winsound
-                winsound.PlaySound(None, winsound.SND_PURGE)
-            except (ImportError, RuntimeError):
-                pass
-        if getattr(self, "_audio_process", None) is not None:
-            try:
-                if self._audio_process.poll() is None:
-                    self._audio_process.terminate()
-            except (OSError, subprocess.SubprocessError):
-                pass
-            self._audio_process = None
-        self._audio_path = None
-
-    def _open_asset_details(self):
-        try:
-            path = self._selected_path()
-            record = sorter_engine.get_indexed_asset(path)
-        except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
-            messagebox.showerror("Sound Details", str(error))
-            return
-
-        theme = gui_theme.THEME
-        dialog = tk.Toplevel(self)
-        self._details_dialog = dialog
-        self._details_path = path
-        dialog.protocol("WM_DELETE_WINDOW", lambda: self._close_details_dialog(dialog))
-        dialog.title("Sound details")
-        dialog.geometry("620x360")
-        dialog.minsize(520, 300)
-        dialog.configure(bg=theme["bg_dark"])
-        self._place_dialog(dialog, 620, 360)
-        tk.Label(
-            dialog, text=record["filename"], font=("Segoe UI", 13, "bold"),
-            bg=theme["bg_dark"], fg=theme["accent_neon"], anchor="w"
-        ).pack(fill="x", padx=18, pady=(16, 8))
-        details = f"Location: {record['path']}"
-        if record["ableton_tags"]:
-            details += "\n\nLive tags (read-only):\n" + "\n".join(record["ableton_tags"])
-        details += "\n\nFolder advice (review only)\n" + tag_evidence.describe_library_evidence(
-            path, gui_theme.USER_LIBRARY_PATH, record["ableton_tags"]
-        )
-        details_frame = tk.Frame(dialog, bg=theme["bg_field"])
-        details_frame.pack(fill="both", expand=True, padx=18, pady=8)
-        details_scroll = ttk.Scrollbar(details_frame)
-        details_scroll.pack(side="right", fill="y")
-        self.sound_details_text = tk.Text(
-            details_frame, height=6, wrap="word", font=("Segoe UI", 9),
-            bg=theme["bg_field"], fg=theme["fg_light"], bd=0,
-            yscrollcommand=details_scroll.set
-        )
-        self.sound_details_text.pack(fill="both", expand=True)
-        details_scroll.configure(command=self.sound_details_text.yview)
-        self.sound_details_text.insert("1.0", details)
-        self.sound_details_text.configure(state="disabled")
-
-        tk.Label(
-            dialog, text="Generated search tags — click to enable or disable:",
-            font=("Segoe UI", 9, "bold"), bg=theme["bg_dark"],
-            fg=theme["fg_light"], anchor="w"
-        ).pack(fill="x", padx=18, pady=(2, 4))
-        tag_buttons = tk.Frame(dialog, bg=theme["bg_dark"])
-        tag_buttons.pack(fill="x", padx=18, pady=(0, 10))
-        all_tags = sorted(
-            tag for tag in set(record["tags"]) | set(record.get("disabled_tags", []))
-            if tag.startswith("name:")
-        )
-        tag_states = {tag: tag in record["tags"] for tag in all_tags}
-        tag_button_refs = {}
-        tag_columns = 3
-        for column in range(tag_columns):
-            tag_buttons.grid_columnconfigure(column, weight=1)
-        for index, tag in enumerate(all_tags):
-            enabled = tag_states[tag]
-            tag_button = tk.Button(
-                tag_buttons, text=tag, font=("Segoe UI", 8),
-                bg=theme["tag_enabled"] if enabled else theme["tag_disabled"],
-                fg="white" if enabled else theme["fg_muted"],
-                activebackground=theme["tag_enabled"] if enabled else theme["tag_disabled"],
-                activeforeground="white" if enabled else theme["fg_light"],
-                bd=0, padx=8, pady=3,
-                command=lambda selected_tag=tag: self._toggle_asset_tag(
-                    path, selected_tag, tag_states, tag_button_refs[selected_tag]
-                )
-            )
-            tag_button.grid(
-                row=index // tag_columns, column=index % tag_columns,
-                sticky="w", padx=(0, 8), pady=2
-            )
-            tag_button_refs[tag] = tag_button
-        if not all_tags:
-            tk.Label(
-                tag_buttons, text="No tags yet", font=("Segoe UI", 8, "italic"),
-                bg=theme["bg_dark"], fg=theme["fg_muted"]
-            ).pack(anchor="w")
-
-    def _place_dialog(self, dialog, width, height):
-        """Centers a child window over the main app and keeps it on-screen."""
-        parent = self.winfo_toplevel()
-        parent.update_idletasks()
-        dialog.update_idletasks()
-        parent_x = parent.winfo_rootx()
-        parent_y = parent.winfo_rooty()
-        parent_width = parent.winfo_width()
-        parent_height = parent.winfo_height()
-        x = parent_x + max((parent_width - width) // 2, 0)
-        y = parent_y + max((parent_height - height) // 2, 0)
-        screen_width = dialog.winfo_screenwidth()
-        screen_height = dialog.winfo_screenheight()
-        x = min(x, max(screen_width - width, 0))
-        y = min(y, max(screen_height - height, 0))
-        dialog.geometry(f"{width}x{height}+{x}+{y}")
-        dialog.transient(parent)
-        dialog.lift()
-        dialog.focus_force()
-
-    def _close_details_dialog(self, dialog):
-        if dialog.winfo_exists():
-            dialog.destroy()
-        if getattr(self, "_details_dialog", None) is dialog:
-            self._details_dialog = None
-            self._details_path = None
-
-    def _reopen_details_dialog(self):
-        dialog = getattr(self, "_details_dialog", None)
-        if dialog is not None and dialog.winfo_exists():
-            self._close_details_dialog(dialog)
-            self._open_asset_details()
-
-    def _toggle_asset_tag(self, path, tag, tag_states, tag_button):
-        """Enables or disables a tag for the sound shown in the details dialog."""
-        enabled = not tag_states[tag]
-        lease = gui_theme.claim_library_job(self, "Tag state update")
-        if lease is None:
-            return
-        try:
-            with lease:
-                sorter_engine.set_asset_tag_enabled(path, tag, enabled)
-        except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
-            messagebox.showerror("Tag Update Failed", str(error))
-            return
-        tag_states[tag] = enabled
-        theme = gui_theme.THEME
-        tag_button.configure(
-            bg=theme["tag_enabled"] if enabled else theme["tag_disabled"],
-            fg="white" if enabled else theme["fg_muted"],
-            activebackground=theme["tag_enabled"] if enabled else theme["tag_disabled"],
-            activeforeground="white" if enabled else theme["fg_light"],
-        )
-        self._render_results()
-        if self.status_label_ref:
-            self.status_label_ref.config(
-                text=f" Application Status: Tag {'enabled' if enabled else 'disabled'} for sound.",
-                fg=theme["accent_neon"]
-            )
+        preview = getattr(self, "_audio_preview", None)
+        if preview is not None:
+            preview.stop()

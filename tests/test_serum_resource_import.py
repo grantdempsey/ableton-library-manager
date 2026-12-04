@@ -1,14 +1,18 @@
 import os
 import json
 from pathlib import Path
+import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import serum_presets
 import performance_log
+import library_jobs
 import sorter_engine
+from job_progress import JobOutcome, JobProgress, JobResult
 from tab_import import ImportTab
 
 
@@ -22,7 +26,18 @@ class SerumResourceImportTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        patcher = mock.patch.object(sorter_engine, "ASSET_INDEX_FILE", str(self.root / "assets.db"))
+        for target, attribute, value in (
+            (sorter_engine, "ASSET_INDEX_FILE", str(self.root / "assets.db")),
+            (sorter_engine, "CONFIG_FILE", str(self.root / "config.json")),
+        ):
+            patcher = mock.patch.object(target, attribute, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(
+            library_jobs,
+            "coordinator",
+            library_jobs.LibraryJobCoordinator(self.root / "library_jobs.lock"),
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.source = self.root / "Xfer" / "Serum 2 Presets"
@@ -63,17 +78,19 @@ class SerumResourceImportTests(unittest.TestCase):
             ) for path in root.rglob("*") if path.is_file()
         }
 
-    def run_import(self, *, preview=False, copy_mode=True, source=None, library=None):
+    def run_import(self, *, preview=False, copy_mode=True, source=None, library=None, status_updates=None):
         completed = threading.Event()
         callbacks = []
+        status_updates = status_updates if status_updates is not None else []
         worker = sorter_engine.SerumResourceImporter(
             str(source or self.source), str(library or self.library),
-            ImmediateWindow(), lambda _message: None,
+            ImmediateWindow(), status_updates.append,
             lambda stats, mode: (callbacks.append((stats, mode)), completed.set()),
             preview_only=preview, copy_mode=copy_mode,
         )
         worker.start_parallel_sort()
         self.assertTrue(completed.wait(10), "resource import did not finish")
+        self.assertIsNotNone(worker.worker_thread, status_updates)
         worker.worker_thread.join(5)
         self.assertEqual(1, len(callbacks))
         return worker
@@ -82,19 +99,43 @@ class SerumResourceImportTests(unittest.TestCase):
         self.assertEqual(self.original, self.snapshot(self.source))
         self.assertTrue((self.source / "Curves" / "User").is_dir())
 
+    def test_nested_zip_blocks_complete_resource_copy_without_changes(self):
+        archive = self.source / "Tables" / "User" / "pack.ZIP"
+        archive.write_bytes(b"pack")
+        original = self.snapshot(self.source)
+        for preview in (True, False):
+            with self.subTest(preview=preview):
+                worker = self.run_import(preview=preview)
+                self.assertTrue(worker.operation_errors)
+                self.assertIn("Extract the pack", worker.operation_errors[0]["error"])
+                self.assertFalse(self.library.exists())
+                self.assertEqual(original, self.snapshot(self.source))
+
     def test_preview_then_copy_preserves_every_resource_and_empty_folder(self):
         with mock.patch.object(sorter_engine, "index_asset") as index:
-            preview = self.run_import(preview=True)
+            preview_updates = []
+            preview = self.run_import(preview=True, status_updates=preview_updates)
             self.assertEqual([], preview.operation_errors)
             self.assertEqual(len(self.contents), len(preview.preview_records))
             self.assertEqual(
                 len(self.contents), preview.stats["Serum 2 Resource Files Planned"]
             )
+            preview_progress = [
+                update for update in preview_updates if isinstance(update, JobProgress)
+            ]
+            self.assertEqual(len(self.contents), preview_progress[-1].completed)
+            self.assertEqual(len(self.contents), preview_progress[-1].total)
             self.assertFalse(self.library.exists())
-            copied = self.run_import()
+            copy_updates = []
+            copied = self.run_import(status_updates=copy_updates)
             index.assert_not_called()
         self.assertEqual([], copied.operation_errors)
         self.assertEqual(len(self.contents), copied.stats["Serum 2 Resource Files Copied"])
+        copy_progress = [
+            update for update in copy_updates if isinstance(update, JobProgress)
+        ]
+        self.assertEqual(len(self.contents), copy_progress[-1].completed)
+        self.assertEqual(len(self.contents), copy_progress[-1].total)
         self.assertEqual(self.copied, self.snapshot(self.target))
         self.assertTrue((self.target / "Curves" / "User").is_dir())
         self.assertFalse((self.target / "Serum 2 Presets").exists())
@@ -263,10 +304,14 @@ class SerumResourceImportTests(unittest.TestCase):
         self.assert_source_unchanged()
 
     def test_source_links_report_an_explicit_error_even_without_symlink_privilege(self):
-        original = Path.is_symlink
+        original = Path.lstat
         linked_path = self.source / "ReadMe.txt"
+        def inspect(path):
+            if path == linked_path:
+                return SimpleNamespace(st_mode=stat.S_IFLNK, st_reparse_tag=0)
+            return original(path)
         with mock.patch.object(
-            Path, "is_symlink", lambda path: path == linked_path or original(path)
+            Path, "lstat", autospec=True, side_effect=inspect
         ):
             worker = self.run_import()
         self.assertEqual(1, len(worker.operation_errors))
@@ -311,7 +356,6 @@ class SerumResourceImportTests(unittest.TestCase):
         panel.src_dir_var.get.return_value = str(self.source)
         panel.dest_dir_var.get.return_value = str(self.library)
         panel.copy_mode_var.get.return_value = True
-        panel._selected_scope.return_value = (False, True)
         with mock.patch("tab_import.SerumResourceImporter") as resources, mock.patch(
             "tab_import.ParallelLibrarySorter"
         ) as sounds:
@@ -327,37 +371,20 @@ class SerumResourceImportTests(unittest.TestCase):
         panel.src_dir_var.get.return_value = str(self.source)
         panel.dest_dir_var.get.return_value = str(self.library)
         panel.copy_mode_var.get.return_value = False
-        panel._selected_scope.return_value = (False, True)
         with mock.patch("tab_import.SerumResourceImporter") as resources, mock.patch(
             "tab_import.messagebox.showwarning"
         ) as warning:
             ImportTab._start_import(panel, preview=True)
         warning.assert_called_once()
+        self.assertIn("Copy (keep originals)", warning.call_args.args[1])
         resources.assert_not_called()
-        self.assertFalse(self.library.exists())
-        self.assert_source_unchanged()
-
-    def test_import_ui_audio_only_selection_requires_supported_resource_mode(self):
-        panel = mock.MagicMock()
-        panel.active_sorter = None
-        panel.src_dir_var.get.return_value = str(self.source)
-        panel.dest_dir_var.get.return_value = str(self.library)
-        panel.copy_mode_var.get.return_value = True
-        panel._selected_scope.return_value = (True, False)
-        with mock.patch("tab_import.SerumResourceImporter") as resources, mock.patch(
-            "tab_import.ParallelLibrarySorter"
-        ) as sounds, mock.patch("tab_import.messagebox.showwarning") as warning:
-            ImportTab._start_import(panel, preview=True)
-        warning.assert_called_once()
-        self.assertIn("Audio + supported presets", warning.call_args.args[1])
-        resources.assert_not_called()
-        sounds.assert_not_called()
         self.assertFalse(self.library.exists())
         self.assert_source_unchanged()
 
     def test_completion_reports_conflicts_as_warning_not_success(self):
         panel = mock.MagicMock()
         panel.active_sorter.preview_only = False
+        panel.active_sorter.zip_finalization = None
         panel.active_sorter.cancel_event.is_set.return_value = False
         panel.active_sorter.operation_errors = [{
             "operation": "Serum 2 resource import", "source": str(self.source),
@@ -366,7 +393,13 @@ class SerumResourceImportTests(unittest.TestCase):
         with mock.patch("tab_import.tab_matrix.rescan_suggestions"), mock.patch(
             "tab_import.messagebox.showwarning"
         ) as warning, mock.patch("tab_import.messagebox.showinfo") as success:
-            ImportTab.handle_pipeline_completion(panel, {"Errors/Skipped Files": 1}, True)
+            ImportTab.handle_pipeline_completion(
+                panel,
+                JobResult(
+                    "Import", JobOutcome.FAILED, error_count=1, copy_mode=True,
+                    counts={"Errors/Skipped Files": 1},
+                ),
+            )
         warning.assert_called_once()
         self.assertIn("Import needs review", warning.call_args.args[1])
         success.assert_not_called()
@@ -379,7 +412,7 @@ class SerumResourceImportTests(unittest.TestCase):
         with mock.patch("tab_import.tab_matrix.rescan_suggestions"), mock.patch(
             "tab_import.messagebox.showinfo"
         ) as notice:
-            ImportTab.handle_pipeline_completion(panel, worker.stats, True)
+            ImportTab.handle_pipeline_completion(panel, worker.create_job_result())
         text = notice.call_args.args[1]
         self.assertIn(str(self.target), text)
         self.assertIn("NEXT STEP: In Serum 2", text)
@@ -398,7 +431,7 @@ class SerumResourceImportTests(unittest.TestCase):
         with mock.patch("tab_import.tab_matrix.rescan_suggestions"), mock.patch(
             "tab_import.messagebox.showinfo"
         ) as notice:
-            ImportTab.handle_pipeline_completion(panel, worker.stats, True)
+            ImportTab.handle_pipeline_completion(panel, worker.create_job_result())
         text = notice.call_args.args[1]
         self.assertIn(str(self.target), text)
         self.assertIn("Preview complete; no files were changed", text)

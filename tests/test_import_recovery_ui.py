@@ -10,7 +10,9 @@ from unittest import mock
 import library_state
 import ableton_tags
 import sorter_engine
+from job_progress import JobOutcome, JobProgress, JobResult
 from tab_import import ImportTab
+from tab_exclusions import ExclusionsTab
 
 
 class ImportRecoveryTests(unittest.TestCase):
@@ -92,7 +94,91 @@ class ImportRecoveryTests(unittest.TestCase):
         ImportTab.cancel_import(panel)
         worker.cancel.assert_called_once()
         panel.cancel_btn.config.assert_called_once_with(state="disabled")
+        self.assertIn("Sound checks", panel.write_console_message.call_args.args[0])
         self.assertIn("Completed moves remain", panel.write_console_message.call_args.args[0])
+
+    def test_editing_settings_during_import_does_not_enable_controls_or_hide_progress(self):
+        panel = SimpleNamespace(
+            reviewed_plan={"old": True}, _reviewed_settings=("old",),
+            _import_pending=True, _undo_pending=False,
+            apply_btn=mock.Mock(), preview_btn=mock.Mock(), export_btn=mock.Mock(),
+            import_status_var=mock.Mock(),
+        )
+        ImportTab._invalidate_review(panel)
+        self.assertIsNone(panel.reviewed_plan)
+        panel.apply_btn.config.assert_not_called()
+        panel.preview_btn.config.assert_not_called()
+        panel.import_status_var.set.assert_not_called()
+        panel.export_btn.config.assert_called_once_with(state="disabled")
+
+    def test_exclusions_reload_before_editing_after_external_change(self):
+        panel = SimpleNamespace(
+            active_exclusions_set={"Old", "No Key Info"},
+            refresh_exclusion_list=mock.Mock(), update_configuration_state=lambda: False,
+            ent_pattern=mock.Mock(),
+        )
+        panel._refresh_external_exclusions = lambda: ExclusionsTab._refresh_external_exclusions(panel)
+        with mock.patch.object(sorter_engine, "IGNORED_DIRECTORIES", ["New"]), \
+                mock.patch("tab_exclusions.messagebox.showwarning") as warning:
+            ExclusionsTab.add_exclusion_pattern(panel)
+        self.assertEqual({"New", "No Key Info"}, panel.active_exclusions_set)
+        panel.refresh_exclusion_list.assert_called_once()
+        panel.ent_pattern.get.assert_not_called()
+        warning.assert_called_once()
+
+    def test_exclusion_removal_requires_fresh_review_after_confirmation(self):
+        tree = mock.Mock()
+        tree.selection.return_value = ("row",)
+        tree.item.return_value = ("old",)
+        panel = SimpleNamespace(
+            active_exclusions_set={"Old", "No Key Info"}, tree=tree,
+            _exclusion_rows={"row": {"Old"}}, update_configuration_state=lambda: False,
+            refresh_exclusion_list=mock.Mock(), flush_changes_to_backend_memory=mock.Mock(),
+            winfo_toplevel=lambda: None,
+        )
+        panel._refresh_external_exclusions = lambda: ExclusionsTab._refresh_external_exclusions(panel)
+
+        def confirm(*_args):
+            sorter_engine.IGNORED_DIRECTORIES = ["Old", "New"]
+            return True
+
+        with mock.patch.object(sorter_engine, "IGNORED_DIRECTORIES", ["Old"]), \
+                mock.patch("tab_exclusions.ask_confirm", side_effect=confirm), \
+                mock.patch("tab_exclusions.messagebox.showwarning") as warning:
+            ExclusionsTab.remove_exclusion_pattern(panel)
+        panel.flush_changes_to_backend_memory.assert_not_called()
+        self.assertEqual({"Old", "New", "No Key Info"}, panel.active_exclusions_set)
+        warning.assert_called_once()
+
+    def test_partial_legacy_merge_refreshes_exclusions_after_failure(self):
+        lease = mock.Mock()
+        panel = SimpleNamespace(
+            active_exclusions_set={"Old", "No Key Info"},
+            update_configuration_state=lambda: False,
+            winfo_toplevel=lambda: None,
+            refresh_exclusion_list=mock.Mock(), configuration_notice=mock.Mock(),
+        )
+        entries = [
+            {"path": "first", "digest": "one", "missing": ["First"]},
+            {"path": "second", "digest": "two", "missing": ["Second"]},
+        ]
+        def merge(path, **_kwargs):
+            if path == "second":
+                raise ValueError("profile changed")
+            sorter_engine.IGNORED_DIRECTORIES = ["Old", "First"]
+
+        with mock.patch("tab_exclusions.gui_theme.claim_library_job", return_value=lease), \
+                mock.patch.object(sorter_engine, "pending_legacy_exclusions", return_value=entries), \
+                mock.patch.object(sorter_engine, "merge_legacy_exclusions", side_effect=merge), \
+                mock.patch("tab_exclusions.ask_confirm", return_value=True), \
+                mock.patch("tab_exclusions.messagebox.showerror") as error:
+            ExclusionsTab.review_previous_settings(panel)
+        self.assertEqual({"Old", "First", "No Key Info"}, panel.active_exclusions_set)
+        panel.refresh_exclusion_list.assert_called_once()
+        lease.release.assert_called_once()
+        self.assertIn("1 profile(s) were merged", error.call_args.args[1])
+
+
 
     def test_audio_only_preview_and_copy_exclude_resources_and_preserve_originals(self):
         incoming = self.root / "MDrummer"
@@ -102,8 +188,8 @@ class ImportRecoveryTests(unittest.TestCase):
             path = incoming / ("kick" + suffix.upper())
             path.write_bytes(("fixture " + suffix).encode())
             original[path] = path.read_bytes()
-        sample = next(path for path in original if path.suffix.lower() == ".wav")
-        ableton_tags.prepare_edit([str(sample)], "Drums|Kick").commit()
+        samples = [str(path) for path in original if path.suffix.lower() in sorter_engine.AUDIO_EXTS]
+        ableton_tags.prepare_edit(samples, "Drums|Kick").commit()
         source_snapshot = {
             path: (path.read_bytes(), path.stat().st_mtime_ns)
             for path in incoming.rglob("*") if path.is_file()
@@ -182,11 +268,9 @@ class ImportRecoveryTests(unittest.TestCase):
                 self.assertEqual(1, len(worker.operation_errors))
                 self.assertEqual([], worker.operation_plan)
 
-    def test_audio_only_ui_passes_filter_independently_of_copy_mode(self):
+    def test_import_ui_always_includes_supported_presets_in_move_preview(self):
         panel = mock.MagicMock()
         panel.active_sorter = None
-        panel.audio_only_var.get.return_value = True
-        panel._selected_scope.return_value = (True, False)
         panel.winfo_toplevel.return_value._closing = False
         panel.src_dir_var.get.return_value = str(self.root)
         panel.dest_dir_var.get.return_value = str(self.root / "library")
@@ -194,9 +278,187 @@ class ImportRecoveryTests(unittest.TestCase):
         with mock.patch("tab_import.gui_theme.library_job_available", return_value=True), \
                 mock.patch("tab_import.ParallelLibrarySorter") as worker:
             ImportTab._start_import(panel, preview=True)
-        self.assertTrue(worker.call_args.kwargs["audio_only"])
+        self.assertFalse(worker.call_args.kwargs["audio_only"])
+        self.assertTrue(worker.call_args.kwargs["supported_only"])
         self.assertFalse(worker.call_args.kwargs["copy_mode"])
         self.assertTrue(worker.call_args.kwargs["preview_only"])
+
+    def test_supported_import_previews_and_copies_midi(self):
+        source = self.root / "incoming"
+        source.mkdir()
+        for name in ("kick.wav", "clip.mid", "clip.midi", "notes.txt"):
+            (source / name).write_bytes(name.encode())
+        ableton_tags.prepare_edit([str(source / "kick.wav")], "Drums|Kick").commit()
+        destination = self.root / "library"
+        plans = []
+        for preview in (True, False):
+            completed = threading.Event()
+            worker = sorter_engine.ParallelLibrarySorter(
+                str(source), str(destination),
+                SimpleNamespace(after=lambda _delay, callback: callback()),
+                lambda _: None, lambda *_: completed.set(),
+                copy_mode=True, supported_only=True, preview_only=preview,
+                smart_learning_enabled=False,
+            )
+            worker.start_parallel_sort()
+            self.assertTrue(completed.wait(30))
+            worker.worker_thread.join()
+            self.assertEqual([], worker.operation_errors)
+            plans.append({Path(item["source"]).name for item in worker.operation_plan})
+        self.assertEqual({"kick.wav", "clip.mid", "clip.midi"}, plans[0])
+        self.assertEqual(plans[0], plans[1])
+        self.assertEqual({"clip.mid", "clip.midi"}, {
+            path.name for path in destination.rglob("*")
+            if path.suffix.lower() in {".mid", ".midi"}
+        })
+
+    def test_mixed_sources_plan_collisions_together_and_undo_both_roots(self):
+        source = self.root / "incoming"
+        stage = self.root / "staged"
+        source.mkdir()
+        stage.mkdir()
+        loose = source / "clip.mid"
+        extracted = stage / "clip.mid"
+        loose.write_bytes(b"loose")
+        extracted.write_bytes(b"archive")
+        destination = self.root / "library"
+        done = threading.Event()
+        worker = sorter_engine.ParallelLibrarySorter(
+            str(source), str(destination),
+            SimpleNamespace(after=lambda _delay, callback: callback()),
+            lambda _: None, lambda *_: done.set(), copy_mode=False,
+            supported_only=True, additional_sources=(str(stage),),
+            smart_learning_enabled=False,
+        )
+        worker.start_parallel_sort()
+        self.assertTrue(done.wait(30))
+        worker.worker_thread.join()
+        self.assertEqual([], worker.operation_errors)
+        paths = {Path(record["destination_path"]) for record in worker.operation_plan}
+        self.assertEqual(2, len(paths))
+        self.assertEqual({b"loose", b"archive"}, {path.read_bytes() for path in paths})
+        records = [json.loads(line) for line in Path(worker.move_log_path).read_text().splitlines()]
+        self.assertEqual({str(source), str(stage)}, {record["source_root"] for record in records})
+        self.assertFalse(sorter_engine.undo_move_log(worker.move_log_path)["errors"])
+        self.assertEqual(b"loose", loose.read_bytes())
+        self.assertEqual(b"archive", extracted.read_bytes())
+
+    def test_mixed_preview_rejects_changes_in_either_source(self):
+        source = self.root / "incoming"
+        stage = self.root / "staged"
+        source.mkdir()
+        stage.mkdir()
+        loose = source / "loose.mid"
+        extracted = stage / "archive.mid"
+        for path in (loose, extracted):
+            path.write_bytes(b"original")
+        destination = self.root / "library"
+        for changed in (loose, extracted):
+            with self.subTest(changed=changed):
+                done = threading.Event()
+                def make_worker(**options):
+                    return sorter_engine.ParallelLibrarySorter(
+                        str(source), str(destination),
+                        SimpleNamespace(after=lambda _delay, callback: callback()),
+                        lambda _: None, lambda *_: done.set(), copy_mode=True,
+                        supported_only=True, additional_sources=(str(stage),),
+                        smart_learning_enabled=False, **options,
+                    )
+                preview = make_worker(preview_only=True)
+                preview.start_parallel_sort()
+                self.assertTrue(done.wait(30))
+                preview.worker_thread.join()
+                self.assertEqual([], preview.operation_errors)
+                changed.write_bytes(b"changed content")
+                done.clear()
+                worker = make_worker(approved_plan=preview.reviewed_plan)
+                worker.start_parallel_sort()
+                self.assertTrue(done.wait(30))
+                worker.worker_thread.join()
+                self.assertTrue(any("stale" in error["error"] for error in worker.operation_errors))
+                self.assertFalse(destination.exists())
+                changed.write_bytes(b"original")
+
+    def test_mixed_sources_merge_identical_files_and_undo_both(self):
+        source = self.root / "incoming"
+        stage = self.root / "staged"
+        source.mkdir()
+        stage.mkdir()
+        for root in (source, stage):
+            (root / "clip.mid").write_bytes(b"same MIDI")
+        done = threading.Event()
+        worker = sorter_engine.ParallelLibrarySorter(
+            str(source), str(self.root / "library"),
+            SimpleNamespace(after=lambda _delay, callback: callback()),
+            lambda _: None, lambda *_: done.set(), copy_mode=False,
+            supported_only=True, additional_sources=(str(stage),),
+            smart_learning_enabled=False,
+        )
+        worker.start_parallel_sort()
+        self.assertTrue(done.wait(30))
+        worker.worker_thread.join()
+        self.assertEqual([], worker.operation_errors)
+        self.assertEqual({"move", "duplicate"}, {record["action"] for record in worker.operation_plan})
+        self.assertEqual(1, len(list((self.root / "library").rglob("*.mid"))))
+        self.assertFalse(sorter_engine.undo_move_log(worker.move_log_path)["errors"])
+        self.assertEqual(b"same MIDI", (source / "clip.mid").read_bytes())
+        self.assertEqual(b"same MIDI", (stage / "clip.mid").read_bytes())
+
+
+
+    def test_mixed_preview_keeps_metadata_separate_for_identical_names(self):
+        source = self.root / "incoming"
+        stage = self.root / "staged"
+        source.mkdir()
+        stage.mkdir()
+        for root in (source, stage):
+            (root / "sound.wav").write_bytes(b"audio")
+        done = threading.Event()
+        worker = sorter_engine.ParallelLibrarySorter(
+            str(source), str(self.root / "library"),
+            SimpleNamespace(after=lambda _delay, callback: callback()),
+            lambda _: None, lambda *_: done.set(), copy_mode=True, preview_only=True,
+            supported_only=True, additional_sources=(str(stage),),
+            smart_learning_enabled=False,
+        )
+        metadata = {str(source): {"sound.wav": ["kick"]},
+                    str(stage): {"sound.wav": ["snare"]}}
+        ableton_tags.prepare_edit([str(source / "sound.wav")], "Drums|Kick").commit()
+        ableton_tags.prepare_edit([str(stage / "sound.wav")], "Drums|Snare").commit()
+        with mock.patch.object(sorter_engine, "harvest_ableton_metadata",
+                               side_effect=lambda root: metadata[root]):
+            worker.start_parallel_sort()
+            self.assertTrue(done.wait(30))
+            worker.worker_thread.join()
+        self.assertEqual([], worker.operation_errors)
+        destinations = {
+            record["source"]: record["destination_path"]
+            for record in worker.operation_plan
+        }
+        self.assertIn("Kicks", destinations[str(source / "sound.wav")])
+        self.assertIn("Snares", destinations[str(stage / "sound.wav")])
+
+    def test_mixed_sources_reject_overlapping_library_before_transfer(self):
+        source = self.root / "incoming"
+        stage = self.root / "staged"
+        source.mkdir()
+        stage.mkdir()
+        (source / "loose.mid").write_bytes(b"loose")
+        (stage / "archive.mid").write_bytes(b"archive")
+        done = threading.Event()
+        worker = sorter_engine.ParallelLibrarySorter(
+            str(source), str(source / "library"),
+            SimpleNamespace(after=lambda _delay, callback: callback()),
+            lambda _: None, lambda *_: done.set(), copy_mode=False,
+            supported_only=True, additional_sources=(str(stage),),
+            smart_learning_enabled=False,
+        )
+        worker.start_parallel_sort()
+        self.assertTrue(done.wait(30))
+        self.assertTrue(any("do not overlap" in item["error"] for item in worker.operation_errors))
+        self.assertTrue((source / "loose.mid").exists())
+        self.assertTrue((stage / "archive.mid").exists())
+        self.assertFalse((source / "library").exists())
 
     def test_audio_only_move_preserves_resources_and_can_be_undone(self):
         incoming = self.root / "MDrummer"
@@ -205,6 +467,7 @@ class ImportRecoveryTests(unittest.TestCase):
         resource = incoming / "kick.mdDrumset"
         audio.write_bytes(b"audio")
         resource.write_bytes(b"resource")
+        ableton_tags.prepare_edit([str(audio)], "Drums|Kick").commit()
         done = threading.Event()
         worker = sorter_engine.ParallelLibrarySorter(
             str(incoming), str(self.root / "library"),
@@ -226,13 +489,11 @@ class ImportRecoveryTests(unittest.TestCase):
         self.assertEqual(b"audio", audio.read_bytes())
         self.assertEqual(b"resource", resource.read_bytes())
 
-    def test_audio_only_move_apply_warning_can_abort_without_creating_destination(self):
+    def test_move_apply_warning_can_abort_without_creating_destination(self):
         panel = mock.MagicMock()
         panel.active_sorter = None
         panel._undo_pending = False
         panel.winfo_toplevel.return_value._closing = False
-        panel.audio_only_var.get.return_value = True
-        panel._selected_scope.return_value = (True, False)
         panel.copy_mode_var.get.return_value = False
         panel.src_dir_var.get.return_value = str(self.root)
         panel.dest_dir_var.get.return_value = str(self.root / "destination")
@@ -244,23 +505,6 @@ class ImportRecoveryTests(unittest.TestCase):
         worker.assert_not_called()
         self.assertFalse((self.root / "destination").exists())
 
-    def test_audio_only_does_not_override_complete_serum_resource_workflow(self):
-        panel = mock.MagicMock()
-        panel.active_sorter = None
-        panel.audio_only_var.get.return_value = True
-        panel._selected_scope.return_value = (True, False)
-        panel.copy_mode_var.get.return_value = True
-        panel.src_dir_var.get.return_value = str(self.root)
-        panel.dest_dir_var.get.return_value = str(self.root / "library")
-        panel.winfo_toplevel.return_value._closing = False
-        with mock.patch("tab_import.gui_theme.library_job_available", return_value=True), \
-                mock.patch("tab_import.serum_presets.is_resource_root", return_value=True), \
-                mock.patch("tab_import.messagebox.showwarning") as notice, \
-                mock.patch("tab_import.SerumResourceImporter") as worker:
-            ImportTab._start_import(panel, preview=True)
-        notice.assert_called_once()
-        worker.assert_not_called()
-        self.assertFalse((self.root / "library").exists())
 
     def test_undo_confirms_specific_log_and_uses_shared_background_job(self):
         log = self.root / "moves_1.jsonl"
@@ -270,7 +514,9 @@ class ImportRecoveryTests(unittest.TestCase):
             "job_kind": "import", "record_id": "1", "copy_mode": False,
         }) + "\n")
         panel = SimpleNamespace(
-            _undo_pending=False, _undo_results=queue.Queue(),
+            _undo_pending=False,
+            _undo_results=queue.Queue(),
+            _undo_messages=queue.Queue(),
             winfo_toplevel=lambda: SimpleNamespace(_closing=False),
             run_btn=mock.Mock(), undo_btn=mock.Mock(),
             preview_btn=mock.Mock(), apply_btn=mock.Mock(), export_btn=mock.Mock(),
@@ -286,8 +532,16 @@ class ImportRecoveryTests(unittest.TestCase):
                 mock.patch("tab_import.gui_theme.start_background_job", side_effect=start), \
                 mock.patch.object(sorter_engine, "undo_move_log", return_value=result) as undo:
             ImportTab.undo_move_import(panel)
-        undo.assert_called_once_with(str(log))
-        self.assertIn(str(log), confirm.call_args.args[1])
+        undo.assert_called_once()
+        self.assertEqual(str(log), undo.call_args.args[0])
+        self.assertTrue(callable(undo.call_args.kwargs["progress"]))
+        undo.call_args.kwargs["progress"](1, 1)
+        self.assertEqual(
+            JobProgress("Import", "Moving back", 1, 1),
+            panel._undo_messages.get_nowait(),
+        )
+        self.assertIn("Move import:", confirm.call_args.args[1])
+        self.assertNotIn(str(log), confirm.call_args.args[1])
         self.assertIn("Undo this history item", confirm.call_args.args[0])
         self.assertIn("Copy imports cannot be undone", confirm.call_args.args[1])
         self.assertEqual((result, None), panel._undo_results.get_nowait())

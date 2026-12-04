@@ -824,3 +824,62 @@ Once the user accepts the scope and test results:
 Recommendation: postpone release rather than claim parity prematurely. A narrower
 release is possible only if the user explicitly accepts the documented limits;
 full parity remains a separate completion gate.
+
+## Earlier README release notes
+
+Moved from the README; these describe past releases.
+
+### v2.1.1 hotfix
+
+This release keeps percussion one-shots under `Samples/One-Shots/Percussion`,
+limits learned-rule evidence to the intended catch-all folder, and improves XO
+filter path validation, scan error reporting, and custom-folder handling.
+
+### Stabilization changes after the release audit
+
+- Exclusions save atomically and report errors without publishing failed changes.
+- Advanced refuses unreadable/stale preferences, validates numeric input, and
+  preserves unknown options with unique backups and atomic replacement. The
+  controls are limited to documented platform-specific options; unverified
+  controls were removed and existing unmanaged lines remain.
+- Duplicate moves retain recovery audio and metadata in `move_logs` for undo.
+  Recovery refuses changed destination audio or Live tags. Retained recovery files
+  consume disk space and must not be included in a release archive.
+- Single tag actions now open the same background review/save workflow as batches:
+  no sidecars change until the reviewed operation is explicitly saved.
+- Generated classification tags are regenerated on copy/move. Broad Bass tag
+  advice uses a neutral Bass folder, not a synth-specific destination.
+- Watcher refresh invalidates dropdown suggestions. Library rescan/sidebar
+  completion is queued to the UI thread, and shutdown waits for that work.
+
+### 🆕 What's new in v2.1.0
+- **Library workspace:** Resizable browsing panes, a focused selection inspector, one consolidated Live tag editor, synced Live Favorites, visible Live Collections, saved searches, removable filter chips, and Clear all. App-only custom tags and old app-only favorites are not shown; their legacy rows remain dormant.
+- **Cross-page curation:** Select a page or capture all matching sounds, keep the selection while paging, and see an explicit off-page count. Changing filters clears selection; edits never automatically include newly indexed matches.
+- **Assigned Live tags:** The consolidated editor lists current assignments and selected-sound counts, with add/remove/rename and optional preview-before-save.
+- **Reviewed Live-tag edits:** Choose add/remove/rename and save directly with a confirmation summary, or preview exact per-sample changes first. Use Add to list for optional multi-edit batches. Planning and saving run in the background with sidecar conflict checks and backups.
+- **Discovery filters:** Find untagged samples or sounds missing a manual Live group; combine exact tags with match-all, match-any, or exclusions, and save those searches as collections.
+- **Metadata freshness:** A visible Live metadata monitor checks sidecars in the background, waits for two stable probes, and updates cached keyword and Collection assignments without writing audio or sidecars. Full-scan and library metadata-check times are displayed separately.
+- **Shared Live tags:** Read manual Live 12 sidecars on scans and review cached assignments in the inspector. **Edit Live tags…** opens one editor with current assignments, selected-sound counts, add/remove/rename, optional multiple edits, and Save with optional Preview. Existing sidecars receive backups; concurrent changes detected during review abort saving. Close Live during writes.
+- **Tag-preserving operations:** Manual assignments and Collection membership follow sample copy/move, duplicate merging, nested-folder repair, and undo. See the shared-tag section for limitations and recovery guidance.
+- **Integrations workspace:** The XO folder builder and Serum resource/preset import workflows prepare files for third-party tools; neither verifies that XO recognizes its folder or that Serum resolves copied resources.
+- **Accurate library counts:** Rescans remove confirmed-missing files after external deletion; operation completion refreshes the browser and its sidebar counts.
+- **Live acceptance:** On October 29, the user confirmed an added tag appeared in Live and disappeared after removal. Rename visibility, untouched-neighbor/audio checks, and exact Live/Windows versions remain unreported; full acceptance is still open.
+- **Focused Library:** Removed the separate read-only Ableton catalog viewer and source switch while retaining shared Live vocabulary and all editing features. Results have explicit page navigation, a source-separated generated/manual tag summary, and a folder summary in the inspector.
+- **Conservative suggestions:** All reviewable suggestions, including historical pending candidates, require at least 20 supporters. Scan revalidation uses at least 20 files and 90% agreement, or stricter saved thresholds. Below-threshold candidates remain stored but are hidden and cannot be approved individually or in bulk. Tag-editor dropdown queries run in the background with cached, single-flight loading and stale-result rejection.
+
+### Previous release: v2.0.1
+- Safety: automatic backups before cleanup, move log with **Undo last cleanup**, **Preview changes**, Cancel.
+- Sounds & Tags: independent category/tag highlights, accurate result counts, waveform strip, Auto-play, saved searches, keyboard shortcuts, favorites, faster startup via cached tag counts.
+- Rules: priorities, shadowed-rule detection, explain-a-filename, backup/restore of rules.
+- Home: library status card and in-app README viewer.
+- XO filter folder: **Integrations > Build XO folder** groups your sounds by type (kicks, snares, nature, foley, vocals, textures…) into one folder per type so XO can filter by folder. The default destination is under your home folder. Choose a destination that does not overlap your User Library. The app compares filesystem device IDs to explain when links are unavailable; hard links are attempted on the same filesystem and files are copied across filesystems or when linking is unsupported. Copies use disk space. Originals are never moved. Hard links share file contents and are not independent backups. Keep the folder outside OneDrive. This is a folder-based workflow, not direct XO control; select the folder in XO and verify the expected sounds appear.
+- Rule suggestions: the Rules tab scans your one-shots when the app opens and after every Organize or Import, and proposes new keyword rules (e.g. "djembe" → `Samples/One-Shots/Percussion`, "rain" → a new Nature folder). Every one-shot that no current rule matches, in any folder, is judged by its filename and your Live tags only, so the folder an old rule picked never counts as evidence. Each suggestion shows the priority it would get; **Use this suggestion** ranks it automatically, and **Use all suggestions** adds them in one go. Nothing changes until you approve. Once one-shots are fingerprinted, the **Sounds match folder** column compares each suggestion's own sounds with the rest of the filed library (its own files are never used as examples): at least 5 checked sounds are needed, and when fewer than half sound like the suggested folder the row turns gold and **Use all suggestions** skips it. A status line above the list reports how many one-shots are fingerprinted and offers **Fingerprint now**, **Resume fingerprinting** or **Download model (37 MB)** when useful; suggestions are re-checked when a fingerprinting run adds new fingerprints. **Quarantine suggestion** sets a suggestion aside; open **Quarantine…** to restore it, then refresh suggestions to recheck it. Restoring does not enable a rule.
+- Loop folder layout: on the Rules tab's **Loops** tab, **Edit layout…** lets you choose which levels loops are filed into (Tempo, Key) and reorder them with ▲/▼. The recommendation puts the level with the fewest folders first and leaves out a level most of your loops can't fill. Organize applies the layout to new loops and re-files loops that sit in folders this app created; folders you made yourself are left alone. Use Preview changes first; Undo covers it.
+- The Rules tab contains **Loops**, **One-shots**, **Presets & racks**, and **Exclusions** sections. Exclusions lists folder names the app should leave alone while scanning and organizing.
+- Historical XO releases included a separate keyword editor and folder-learning
+  suggestions. Those controls are removed from the current simplified builder;
+  existing library categories take precedence.
+- Unreadable or malformed profile/XO-folder settings are reported rather than treated as an empty custom-folder list. If loading fails, **Rules > Exclusions** becomes read-only to protect the existing profile; repair the configuration and restart the app to edit it again.
+- Organize now re-checks the Other One-Shots folder, so files that match a rule (or a rule you approve later) move to the right folder. Use **Preview** first; Undo is available.
+- Local app tags were separate from Ableton tags; v2.1.0 adds the explicit shared manual-tag workflow described below.
+- Polish: all dialogs centre on the app, unified green and lavender theme, progress bar with file counts.

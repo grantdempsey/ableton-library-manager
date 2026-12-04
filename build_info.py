@@ -8,15 +8,23 @@ import re
 import subprocess
 import sys
 
-VERSION = "2.2.0-rc.9"
+VERSION = "2.2.0-rc.10"
 
 
 def source_paths(root):
     root = Path(root)
     return sorted(
         [p for p in root.iterdir() if p.is_file() and p.suffix in {".py", ".pyw"}]
-        + [root / "requirements-build.txt", root / "README.md"],
-        key=lambda p: p.name,
+        + list((root / "hooks").glob("*.py"))
+        + list((root / "licenses" / "portaudio").glob("LICENSE"))
+        + [
+            root / "requirements-audio.txt",
+            root / "requirements-build.txt",
+            root / "README.md",
+            root / "USER-GUIDE.md",
+            root / "audio_category_references.json",
+        ],
+        key=lambda p: p.relative_to(root).as_posix(),
     )
 
 
@@ -24,7 +32,7 @@ def source_hash(root):
     digest = hashlib.sha256()
     for path in source_paths(root):
         contents = path.read_bytes()
-        name = path.name.encode("utf-8")
+        name = path.relative_to(root).as_posix().encode("utf-8")
         digest.update(len(name).to_bytes(4, "big") + name)
         digest.update(len(contents).to_bytes(8, "big") + contents)
     return digest.hexdigest()
@@ -45,7 +53,7 @@ def create_metadata(root):
         revision, dirty = None, None
     return {
         "schema": 1, "kind": "packaged", "version": VERSION, "source_sha256": source_hash(root),
-        "source_manifest": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        "source_manifest": {path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                             for path in source_paths(root)},
         "git_revision": revision, "git_dirty": dirty,
         "git_dirty_scope": "repository tracked and untracked non-ignored files",

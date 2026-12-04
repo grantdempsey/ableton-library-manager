@@ -168,7 +168,7 @@ class HousekeepingTests(unittest.TestCase):
         output = self.root / "release_builds"
         candidate = self.candidate(output, "a")
         exe = candidate / "dist" / "app.exe"
-        shutil.copy2(sys.executable, exe)
+        shutil.copy2(sys._base_executable or sys.executable, exe)
         dll = Path(sys.base_prefix) / f"python{sys.version_info.major}{sys.version_info.minor}.dll"
         if dll.exists():
             shutil.copy2(dll, candidate / "dist" / dll.name)
@@ -271,6 +271,21 @@ class HousekeepingTests(unittest.TestCase):
         with mock.patch.object(sorter_engine, "ASSET_INDEX_FILE", str(self.root / "db")):
             summary = housekeeping.storage_summary(build_root=self.root / "builds", library_path="relative")
         self.assertIsNone(summary["categories"]["Library ZIP backups"])
+
+    def test_library_zip_backup_usage_counts_only_selected_backup_files(self):
+        library = self.root / "library"
+        self.assertEqual({"copies": 0, "bytes": 0}, housekeeping.library_zip_backup_usage(library))
+        backups = self.root / "Ableton Library Backups"
+        backups.mkdir()
+        (backups / "User_Library_Backup_a.zip").write_bytes(b"12345")
+        (backups / "User_Library_Backup_b.ZIP").write_bytes(b"1234567")
+        (backups / "other.zip").write_bytes(b"ignored")
+        self.assertEqual({"copies": 2, "bytes": 12}, housekeeping.library_zip_backup_usage(library))
+        with self.assertRaises(ValueError):
+            housekeeping.library_zip_backup_usage("relative")
+        with mock.patch.object(Path, "lstat", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(PermissionError, "denied"):
+                housekeeping.library_zip_backup_usage(library)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import zipfile
 
 import ableton_tags
 import gui_theme
+import library_jobs
 import live_catalog
 import sorter_engine
 
@@ -27,6 +28,12 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        coordinator = mock.patch.object(
+            library_jobs, "coordinator",
+            library_jobs.LibraryJobCoordinator(self.root / "library_jobs.lock"),
+        )
+        coordinator.start()
+        self.addCleanup(coordinator.stop)
         self.library = self.root / "library"
         self.library.mkdir()
         for name, value in (
@@ -45,6 +52,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             "BPM_RANGES", "DRUM_KEYWORDS", "SYNTH_EXTS", "NATIVE_EXTS",
             "IGNORED_DIRECTORIES", "RULE_METADATA", "SMART_LEARNING_ENABLED",
             "LEARNING_COUNTS", "LEARNED_RULE_CANDIDATES", "LOOP_LAYOUT",
+            "LOOP_ROLE_HINTS", "LOOP_ROLE_CANDIDATES",
         ):
             original = getattr(sorter_engine, name)
             self.addCleanup(setattr, sorter_engine, name, original)
@@ -56,6 +64,8 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         config = sorter_engine._default_config()
+        for pattern in config["DRUM_KEYWORDS"]:
+            config.setdefault("RULE_METADATA", {}).setdefault(pattern, {})["audio_override"] = True
         config["ACTIVE_LIBRARY_PATH"] = str(self.library)
         sorter_engine._write_config(config, create_backup=False)
         sorter_engine.load_external_config()
@@ -94,6 +104,167 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         self.app.destroy()
         del self.app
         gc.collect()
+
+    def test_library_bar_shows_library_choice_without_about_button(self):
+        widgets = [self.app]
+        while widgets:
+            widget = widgets.pop()
+            widgets.extend(widget.winfo_children())
+            if isinstance(widget, ttk.Button):
+                self.assertNotEqual("About", widget.cget("text"))
+        self.assertIn(self.app._display_version(), self.app.title())
+        library_bar = self.app.winfo_children()[0]
+        self.assertTrue(any(
+            isinstance(widget, ttk.Button) and widget.cget("text") == "Choose…"
+            for widget in library_bar.winfo_children()
+        ))
+
+    def test_keyboard_navigation_starts_on_tabs_and_follows_workflow_order(self):
+        app = self.app
+        app.update()
+        self.assertLess(app.tab_notebook.index(app.library_workflow),
+                        app.tab_notebook.index(app.rules_panel))
+        self.assertEqual(str(app.tab_notebook), str(app.tk.call("focus", "-lastfor", app)))
+        app.focus_force()
+        app.tab_notebook.focus_set()
+        app.update()
+        app.tab_notebook.event_generate("<Tab>")
+        app.update()
+        self.assertEqual("Getting started guide…", app.focus_get().cget("text"))
+        app.focus_get().event_generate("<Shift-Tab>")
+        app.update()
+        self.assertIs(app.focus_get(), app.tab_notebook)
+        app.tab_notebook.event_generate("<Control-Tab>")
+        app.update()
+        self.assertEqual(str(app.tags_panel), app.tab_notebook.select())
+
+        app.tab_notebook.select(0)
+        app.update()
+        app.tab_notebook.focus_set()
+        app.tab_notebook.event_generate("<Tab>")
+        app.update()
+        with mock.patch("tab_cover.open_guide") as guide:
+            app.focus_get().invoke()
+            app.update()
+        guide.assert_called_once()
+        self.assertEqual(app.tab_notebook.tabs()[0], app.tab_notebook.select())
+        app.tab_notebook.focus_set()
+        app.update()
+        self.assertIs(app.focus_get(), app.tab_notebook)
+
+        app.open_library_workflow("add")
+        app.update()
+        panel = app.import_dashboard
+        self.assertIs(panel.apply_btn.tk_focusNext(), panel.preview_btn)
+        self.assertIs(panel.apply_btn.tk_focusPrev(), panel.move_radio)
+
+        app.tab_notebook.select(app.experimental_panel)
+        app.update()
+        app.experimental_panel.ent_vst_limit.focus_set()
+        app.update()
+        app.experimental_panel.handle_tab_visibility_sequence()
+        self.assertIs(app.focus_get(), app.experimental_panel.ent_vst_limit)
+        self.assertEqual("Save changes", app.experimental_panel.ent_vst_limit.tk_focusNext().cget("text"))
+
+    def test_nested_tabs_do_not_restore_focus_to_hidden_buttons(self):
+        app = self.app
+        app.update()
+        app.focus_force()
+        app.tab_notebook.select(app.rules_panel)
+        app.update()
+        pending = [app.rules_panel]
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if isinstance(widget, ttk.Notebook):
+                sections = widget
+            if isinstance(widget, tk.Button) and widget.cget("text") == "Refresh suggestions":
+                refresh = widget
+        sections.select(1)
+        app.update()
+        refresh.focus_set()
+        app.update()
+        self.assertIs(app.focus_get(), refresh)
+        sections.select(2)
+        app.update()
+        self.assertIs(app.focus_get(), sections)
+        sections.select(1)
+        app.update()
+        self.assertIs(app.focus_get(), sections)
+        self.assertIsNotNone(refresh.tk_focusPrev())
+        refresh.focus_set()
+        app.update()
+        action = mock.Mock()
+        refresh.configure(command=action)
+        refresh.event_generate("<space>")
+        deadline = time.monotonic() + 1
+        while not action.called and time.monotonic() < deadline:
+            app.update()
+            time.sleep(0.01)
+        action.assert_called_once()
+
+        app.tab_notebook.select(app.library_workflow)
+        app.library_workflow.show_mode("refine")
+        app.update()
+        button = app.library_workflow.refine_review_button
+        button.focus_set()
+        app.update()
+        app.library_workflow.show_mode("add")
+        app.update()
+        self.assertIs(app.focus_get(), app.library_workflow.content)
+
+    def test_history_refresh_preserves_selection_and_labels_quarantine(self):
+        history = Path(sorter_engine._move_log_dir()) / "review.jsonl"
+        history.parent.mkdir(exist_ok=True)
+        history.write_text(json.dumps({"job_kind": "bloat_cleanup"}) + "\n", encoding="utf-8")
+        with mock.patch.object(sorter_engine, "describe_move_log", return_value=(1, "Nov 27, 2026 01:00 PM")), \
+                mock.patch.object(self.app, "_show_history_space"):
+            self.app.open_history_recovery()
+            tree = self.app._history_tree
+            item = tree.get_children()[0]
+            tree.selection_set(item)
+            tree.focus(item)
+            self.app._refresh_history_list()
+        selected = tree.selection()
+        self.assertEqual(1, len(selected))
+        self.assertEqual(str(history), self.app._history_paths[selected[0]])
+        self.assertEqual(selected[0], tree.focus())
+        self.assertEqual("Quarantine", tree.item(selected[0], "values")[0])
+
+    def test_history_failed_refresh_keeps_entries_and_reports_error(self):
+        history = Path(sorter_engine._move_log_dir()) / "review.jsonl"
+        history.parent.mkdir(exist_ok=True)
+        history.write_text(json.dumps({"job_kind": "organize"}) + "\n", encoding="utf-8")
+        with mock.patch.object(sorter_engine, "describe_move_log", return_value=(1, "Nov 27, 2026 01:00 PM")), \
+                mock.patch.object(self.app, "_show_history_space"):
+            self.app.open_history_recovery()
+            tree = self.app._history_tree
+            item = tree.get_children()[0]
+            tree.selection_set(item)
+            self.app._history_selection_changed()
+            paths = dict(self.app._history_paths)
+            with mock.patch.object(os, "listdir", side_effect=PermissionError("history is locked")), \
+                    mock.patch("tab_matrix.messagebox.showerror") as error:
+                self.app._refresh_history_list()
+        self.assertEqual((item,), tree.get_children())
+        self.assertEqual((item,), tree.selection())
+        self.assertEqual(paths, self.app._history_paths)
+        self.assertEqual("normal", str(self.app._history_undo_button.cget("state")))
+        error.assert_called_once()
+        self.assertIn("history is locked", error.call_args.args[1])
+
+    def test_history_unverifiable_file_date_keeps_the_entry(self):
+        history = Path(sorter_engine._move_log_dir()) / "review.jsonl"
+        history.parent.mkdir(exist_ok=True)
+        history.write_text(json.dumps({"job_kind": "organize"}) + "\n", encoding="utf-8")
+        with mock.patch.object(sorter_engine, "describe_move_log", return_value=(1, "Nov 27, 2026 01:00 PM")), \
+                mock.patch.object(self.app, "_show_history_space"), \
+                mock.patch.object(os.path, "getmtime", side_effect=PermissionError("date unavailable")), \
+                mock.patch("tab_matrix.messagebox.showwarning") as warning:
+            self.app.open_history_recovery()
+        self.assertEqual([str(history)], list(self.app._history_paths.values()))
+        warning.assert_called_once()
+        self.assertIn("date unavailable", warning.call_args.args[1])
 
     def wait(self, predicate):
         deadline = time.monotonic() + 5
@@ -160,7 +331,12 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             self.app._rescan_after_startup_recovery,
         )
         self.app.after_cancel(self.app._startup_rescan_after_id)
-        self.app.tab_notebook.select(page)
+        if page is self.app.import_dashboard:
+            self.app.open_library_workflow("add")
+        elif page is self.app.organize_panel:
+            self.app.open_library_workflow("organize")
+        else:
+            self.app.tab_notebook.select(page)
         self.app.update()
         self.assert_inside(page, self.app)
 
@@ -190,8 +366,10 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             and page.preview_btn.cget("state") == "normal",
             lambda: self.click_button(button),
         )
+        self.app.update_idletasks()
         self.assertEqual([], page.active_sorter.operation_errors)
         self.assertEqual("disabled", page.cancel_btn.cget("state"))
+        self.assertFalse(page.cancel_btn.winfo_ismapped())
 
     def click_button(self, button):
         self.assert_inside(button, self.app)
@@ -207,6 +385,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         tree = self.app._history_tree
         selected = next(item for item, path in self.app._history_paths.items() if path == log_path)
         tree.selection_set(selected)
+        self.app.update()
         self.run_workflow_until(
             lambda: not self.app.import_dashboard._undo_pending,
             self.button_named(self.app._history_window, "Undo selected…").invoke,
@@ -214,6 +393,66 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         self.assertFalse(Path(log_path).exists())
         self.assertTrue(Path(log_path + ".undone").is_file())
         self.assertNotIn(log_path, self.app._history_paths.values())
+
+    def test_import_mixed_folder_skips_nested_zip_and_preserves_it_for_copy_and_move(self):
+        page = self.app.import_dashboard
+        self.prepare_workflow(page)
+        with self.workflow_dialogs() as notices, mock.patch(
+            "sound_match_dialog.fingerprint_automatically"
+        ):
+            for copy_mode in (True, False):
+                with self.subTest(copy_mode=copy_mode):
+                    incoming = self.root / ("mixed-copy" if copy_mode else "mixed-move")
+                    nested = incoming / "nested"
+                    nested.mkdir(parents=True)
+                    loose = incoming / ("copy.mid" if copy_mode else "move.mid")
+                    loose.write_bytes(b"loose MIDI")
+                    archive = nested / "pack.ZIP"
+                    with zipfile.ZipFile(archive, "w") as handle:
+                        handle.writestr("inside.mid", b"ZIP MIDI")
+                    original = archive.read_bytes()
+                    page.src_dir_var.set(str(incoming))
+                    page.dest_dir_var.set(str(self.library))
+                    (page.copy_radio if copy_mode else page.move_radio).invoke()
+                    self.finish_import(page, page.preview_btn)
+                    self.assertEqual(1, page.active_sorter.stats["ZIP Files Skipped"])
+                    self.assertEqual([loose.name], [
+                        Path(record["source"]).name for record in page.active_sorter.operation_plan
+                    ])
+                    self.assertIn("Extract them", notices["showwarning"].call_args.args[1])
+                    destination = Path(page.active_sorter.operation_plan[0]["destination_path"])
+                    self.finish_import(page, page.apply_btn)
+                    self.assertEqual(b"loose MIDI", destination.read_bytes())
+                    self.assertEqual(original, archive.read_bytes())
+                    self.assertEqual(copy_mode, loose.exists())
+                    self.assertFalse(any(self.library.rglob("inside.mid")))
+                    self.assertIn("ZIP files skipped: 1", notices["showwarning"].call_args.args[1])
+                    if not copy_mode:
+                        self.undo_history_item(page.active_sorter.move_log_path)
+                        self.assertEqual(b"loose MIDI", loose.read_bytes())
+                        self.assertEqual(original, archive.read_bytes())
+            notices["showerror"].assert_not_called()
+
+    def test_zip_only_folder_and_direct_zip_are_explained(self):
+        page = self.app.import_dashboard
+        self.prepare_workflow(page)
+        incoming = self.root / "zip-only"
+        incoming.mkdir()
+        archive = incoming / "pack.zip"
+        archive.write_bytes(b"unchanged")
+        page.dest_dir_var.set(str(self.library))
+        with self.workflow_dialogs() as notices:
+            page.src_dir_var.set(str(archive))
+            page.preview_import()
+            self.assertIn("Extract ZIP", notices["showwarning"].call_args.args[1])
+            self.assertIsNone(page.active_sorter)
+            page.src_dir_var.set(str(incoming))
+            self.finish_import(page, page.apply_btn)
+            message = notices["showwarning"].call_args.args[1]
+            self.assertIn("No supported files", message)
+            self.assertIn("ZIP files skipped: 1", message)
+            self.assertEqual(b"unchanged", archive.read_bytes())
+            notices["showerror"].assert_not_called()
 
     def test_import_copy_move_buttons_preview_export_apply_and_history_undo(self):
         page = self.app.import_dashboard
@@ -225,8 +464,10 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
                     incoming.mkdir()
                     source = incoming / ("copy_kick.wav" if copy_mode else "move_snare.wav")
                     source.write_bytes(self.sample.read_bytes())
-                    excluded = incoming / "leave.mid"
-                    excluded.write_bytes(b"untouched MIDI fixture")
+                    midi = incoming / ("clip-copy.mid" if copy_mode else "clip-move.mid")
+                    midi.write_bytes(b"MIDI fixture")
+                    excluded = incoming / "leave.txt"
+                    excluded.write_bytes(b"unsupported fixture")
                     ableton_tags.prepare_edit([str(source)], "Character|Workflow").commit()
                     source_snapshot = self.file_snapshot(incoming)
                     library_snapshot = self.file_snapshot(self.library)
@@ -234,7 +475,6 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
                     page.src_dir_var.set(str(incoming))
                     page.dest_dir_var.set(str(self.library))
                     (page.copy_radio if copy_mode else page.move_radio).invoke()
-                    page.audio_only_check.invoke()
                     self.finish_import(page, page.preview_btn)
                     self.assertIsNotNone(page.reviewed_plan)
                     self.assertEqual(source_snapshot, self.file_snapshot(incoming))
@@ -242,31 +482,41 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
                     self.assertEqual(profile, Path(sorter_engine.CONFIG_FILE).read_bytes())
                     self.assertEqual("normal", page.apply_btn.cget("state"))
                     records = page.active_sorter.preview_records
-                    self.assertEqual([str(source)], [r["source"] for r in records])
-                    destination = Path(records[0]["destination_path"])
+                    self.assertTrue(page.export_btn.winfo_ismapped())
+                    self.assertEqual({str(source), str(midi)}, {r["source"] for r in records})
+                    destination = Path(next(r["destination_path"] for r in records if r["source"] == str(source)))
+                    midi_destination = Path(next(r["destination_path"] for r in records if r["source"] == str(midi)))
                     self.assertFalse(destination.exists())
                     exported = self.root / f"import-{copy_mode}.json"
                     with mock.patch("tab_import.filedialog.asksaveasfilename", return_value=str(exported)):
                         page.export_btn.invoke()
                     self.assertEqual(page.reviewed_plan, json.loads(exported.read_text()))
                     self.finish_import(page, page.apply_btn)
+                    self.assertFalse(page.export_btn.winfo_ismapped())
                     self.assertEqual(source_snapshot[source.name][0], destination.read_bytes())
                     self.assertEqual(["Character|Workflow"], ableton_tags.sample_tags(str(destination)))
                     self.assertIsNotNone(sorter_engine.get_indexed_asset(str(destination)))
-                    self.assertEqual(b"untouched MIDI fixture", excluded.read_bytes())
+                    self.assertEqual(b"MIDI fixture", midi_destination.read_bytes())
+                    self.assertEqual(b"unsupported fixture", excluded.read_bytes())
                     if copy_mode:
                         self.assertEqual(source_snapshot, self.file_snapshot(incoming))
                         self.assertIsNone(page.active_sorter.move_log_path)
                     else:
                         self.assertFalse(source.exists())
+                        self.assertFalse(midi.exists())
                         self.undo_history_item(page.active_sorter.move_log_path)
                         self.assertEqual(source_snapshot[source.name][0], source.read_bytes())
+                        self.assertEqual(b"MIDI fixture", midi.read_bytes())
+                        self.assertFalse(midi_destination.exists())
                         self.assertEqual(["Character|Workflow"], ableton_tags.sample_tags(str(source)))
                         self.assertFalse(destination.exists())
                         self.assertIsNone(sorter_engine.get_indexed_asset(str(destination)))
-                    self.assertEqual("disabled", page.apply_btn.cget("state"))
+                    self.assertEqual("normal", page.apply_btn.cget("state"))
             notices["showerror"].assert_not_called()
             notices["showwarning"].assert_not_called()
+
+
+
 
     def test_organize_buttons_backup_export_apply_and_history_undo(self):
         page = self.app.organize_panel
@@ -286,7 +536,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             ))
             exported = self.root / "organize-plan.json"
             with mock.patch("tab_organize.filedialog.asksaveasfilename", return_value=str(exported)):
-                page.tools_menu.invoke(0)
+                page.btn_export_plan.invoke()
             self.assertEqual(page.reviewed_plan, json.loads(exported.read_text()))
             self.run_workflow_until(lambda: not page.has_pending_job(), lambda: self.click_button(page.btn_execute))
             self.assertEqual([], page.active_sorter.operation_errors)
@@ -371,10 +621,10 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             self.assertEqual(source_snapshot, self.file_snapshot(incoming))
             self.assertEqual(library_snapshot, self.file_snapshot(self.library))
             self.assertIsNone(importing.reviewed_plan)
-            self.assertEqual("disabled", importing.apply_btn.cget("state"))
+            self.assertEqual("normal", importing.apply_btn.cget("state"))
 
             organizing = self.app.organize_panel
-            self.app.tab_notebook.select(organizing)
+            self.app.open_library_workflow("organize")
             self.app.update()
             organizing.cb_backup.invoke()
             self.run_workflow_until(
@@ -389,7 +639,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             self.assertTrue(organizing.active_sorter.operation_errors)
             self.assertEqual(library_snapshot, self.file_snapshot(self.library))
             self.assertIsNone(organizing.reviewed_plan)
-            self.assertEqual("disabled", organizing.btn_execute.cget("state"))
+            self.assertEqual("normal", organizing.btn_execute.cget("state"))
             self.assertEqual(2, notices["showwarning"].call_count)
             notices["showerror"].assert_not_called()
 
@@ -451,8 +701,8 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
                             self.assertEqual(copy_mode, source.exists())
                         else:
                             self.assertEqual(originals[source], source.read_bytes())
-                    self.assertIn("cancelled", page.import_status_var.get().lower())
-                    self.assertEqual("disabled", page.apply_btn.cget("state"))
+                    self.assertIn("stopped", page.import_status_var.get().lower())
+                    self.assertEqual("normal", page.apply_btn.cget("state"))
                     if not copy_mode:
                         self.undo_history_item(page.active_sorter.move_log_path)
                         for source, contents in originals.items():
@@ -474,8 +724,8 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             )
             completed = [r for r in records if Path(r["destination_path"]).exists()]
             self.assertEqual(1, len(completed))
-            self.assertIn("stopped early", page.plan_summary_var.get())
-            self.assertEqual("disabled", page.btn_execute.cget("state"))
+            self.assertIn("stopped", page.plan_summary_var.get().lower())
+            self.assertEqual("normal", page.btn_execute.cget("state"))
             self.undo_history_item(page.active_sorter.move_log_path)
             for source, contents in originals.items():
                 self.assertEqual(contents, source.read_bytes())
@@ -487,7 +737,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         self.app.status_lbl.config(text="Options.txt inspected; not validated by Live.")
         for geometry in ("1180x760", "1020x700", "1180x950"):
             self.app.geometry(geometry)
-            self.app.tab_notebook.select(self.app.organize_panel)
+            self.app.open_library_workflow("organize")
             self.app.update()
             self.assert_inside(self.app.status_lbl, self.app)
             self.assertGreaterEqual(
@@ -496,7 +746,79 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             )
         self.assertEqual([], self.callbacks)
 
+    def test_workflow_header_and_actions_fit_at_minimum_and_default_sizes(self):
+        workflow = self.app.library_workflow
+        header = next(child for child in workflow.winfo_children() if isinstance(child, tk.Frame))
+        labels = [child for child in header.winfo_children() if isinstance(child, tk.Label)]
+        self.assertEqual("Add & Organize", labels[0].cget("text"))
+        default_size = self.app._window_dimensions(
+            self.app.winfo_screenwidth(), self.app.winfo_screenheight()
+        )
+        for width, height in ((1020, 700), default_size):
+            with self.subTest(size=(width, height)):
+                self.app.geometry(f"{width}x{height}")
+                for mode, controls in (
+                    ("add", (workflow.import_dashboard.source_button,
+                             workflow.import_dashboard.copy_radio,
+                             workflow.import_dashboard.preview_btn,
+                             workflow.import_dashboard.apply_btn,
+                             workflow.import_dashboard.console_log)),
+                    ("organize", (workflow.organize_panel.btn_execute,
+                                  workflow.organize_panel.btn_repeated_repair)),
+                    ("refine", (workflow.refine_folder_button,)),
+                ):
+                    self.app.open_library_workflow(mode)
+                    self.app.update()
+                    self.assert_inside(header, workflow)
+                    self.assert_inside(workflow.content, workflow)
+                    self.assertGreater(workflow.content.winfo_rooty(),
+                                       header.winfo_rooty() + header.winfo_height())
+                    if mode == "refine":
+                        workflow.refine_folder_button.event_generate("<FocusIn>")
+                        self.app.update()
+                    for control in controls:
+                        self.assert_inside(control, workflow)
+                    if mode == "refine":
+                        self.assert_inside(workflow.refine_folder_button, workflow.refine_canvas)
+                        if workflow._refine_actions.winfo_reqheight() > workflow.refine_canvas.winfo_height():
+                            self.assertTrue(workflow.refine_scrollbar.winfo_ismapped())
+                        workflow.refine_review_button.event_generate("<FocusIn>")
+                        self.app.update()
+                        self.assert_inside(workflow.refine_review_button, workflow.refine_canvas)
+                    if mode == "add":
+                        self.assertGreaterEqual(
+                            workflow.import_dashboard.console_log.winfo_height(), 30,
+                        )
+        self.assertEqual([], self.callbacks)
+
+    def test_repeated_folder_repair_actions_fit_at_minimum_size(self):
+        workflow = self.app.library_workflow
+        panel = workflow.organize_panel
+        self.app.geometry("1020x700")
+        original_scaling = self.app.tk.call("tk", "scaling")
+        self.addCleanup(self.app.tk.call, "tk", "scaling", original_scaling)
+        for scaling in (1.0, 1.5, 2.0):
+            with self.subTest(scaling=scaling):
+                self.app.tk.call("tk", "scaling", scaling)
+                self.app.open_library_workflow("organize")
+                self.app.update()
+                if not panel.repair_group_open:
+                    panel.btn_repeated_repair.invoke()
+                self.app.update()
+                for control in (panel.scan_nested_btn, panel.repair_nested_btn,
+                                panel.repair_selected_nested_btn, panel.nested_select_all_button,
+                                panel.nested_status_lbl, panel.btn_repeated_repair):
+                    self.assertTrue(control.winfo_ismapped())
+                    self.assert_inside(control, panel._organize_canvas)
+                    self.assertGreaterEqual(control.winfo_width(), control.winfo_reqwidth())
+                    self.assertGreaterEqual(control.winfo_height(), control.winfo_reqheight())
+                self.assertFalse(panel.btn_execute.winfo_ismapped())
+        self.assertEqual([], self.callbacks)
+
     def test_all_pages_and_latest_dialogs_at_supported_window_sizes(self):
+        playback = mock.patch.object(self.app.tags_panel._audio_preview, "play", return_value=True)
+        playback.start()
+        self.addCleanup(playback.stop)
         for geometry in ("1020x700", "1180x760"):
             self.app.geometry(geometry)
             for tab in self.app.tab_notebook.tabs():
@@ -625,7 +947,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
                 self.assertEqual(digest, hashlib.sha256(path.read_bytes()).hexdigest())
             batch.close()
             self.wait(lambda: not browser.has_pending_library_work())
-        self.assertEqual(2, len(list(self.library.rglob("*.bak"))))
+        self.assertEqual(3, len(list(self.library.rglob("*.bak"))))
         self.assertEqual([], self.callbacks)
 
     def test_ui_rescan_reconciles_external_deletion_and_new_audio(self):
@@ -641,6 +963,14 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         self.assertIsNotNone(sorter_engine.get_indexed_asset(str(replacement)))
         self.assertEqual(1, sorter_engine.count_indexed_assets(str(self.library)))
         self.assertEqual({str(replacement)}, set(browser._asset_paths.values()))
+        self.assertEqual(1, sorter_engine.library_status_summary()["sounds"])
+        other_library = self.library.parent / "Other Library"
+        other_library.mkdir()
+        (other_library / "other_kick.wav").write_bytes(replacement.read_bytes())
+        sorter_engine.index_asset(
+            str(other_library / "other_kick.wav"), str(other_library), "test", 1.0, set(),
+        )
+        self.assertEqual(2, sorter_engine.count_indexed_assets())
         self.assertEqual(1, sorter_engine.library_status_summary()["sounds"])
         self.assertEqual("normal", browser.rescan_button.cget("state"))
 
@@ -660,7 +990,8 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
             self.wait(lambda: not batch.busy)
         error.assert_called_once()
         self.assertEqual("Live Tag Edit Failed", error.call_args.args[0])
-        self.assertIn("Tag edit failed.", batch.status_var.get())
+        self.assertIn("Edits were kept", batch.status_var.get())
+        self.assertEqual("Drums|Kick", batch.tag_var.get())
         self.assertEqual(["Character|External"], ableton_tags.sample_tags(str(self.sample)))
         self.assertEqual(before, {path: path.read_bytes() for path in self.library.rglob("*.xmp")})
         self.assertEqual([], list(self.library.rglob("*.bak")))

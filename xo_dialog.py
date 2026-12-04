@@ -1,5 +1,4 @@
 import os
-import sqlite3
 import threading
 import tkinter as tk
 from tkinter import filedialog
@@ -24,9 +23,9 @@ def open_xo_builder(anchor):
         return
 
     win = tk.Toplevel(anchor)
-    win.title("Build XO filter folder")
+    win.title("Build XO folder")
     win.configure(bg=theme["bg_dark"])
-    win.transient(anchor.winfo_toplevel())
+    gui_theme.configure_window_owner(win, anchor)
     win.resizable(True, True)
     win.geometry("700x680")
     win.minsize(640, 580)
@@ -38,14 +37,15 @@ def open_xo_builder(anchor):
         widget.pack(fill="x", padx=20, **pack)
         return widget
 
-    label("Build XO filter folder", ("Segoe UI", 12, "bold"), theme["accent_neon"], pady=(16, 2))
+    label("Build XO folder", ("Segoe UI", 12, "bold"), theme["accent_neon"], pady=(16, 2))
     label("Keeps your library's one-shot categories. Uncategorized sounds use filename and folder keywords. "
           "Files are hard-linked when possible and copied otherwise; originals are not moved. "
           "Hard links share contents, so they are not independent backups. "
           "After building, add the output folder in XO and check the sounds.",
           pady=(0, 10))
-    label("Rebuilding replaces this managed folder after a successful build, removing outdated groups. "
-          "A failed or cancelled build keeps the previous output. Use a dedicated local folder outside cloud sync.",
+    label("Rebuilding replaces this managed folder after a successful build and keeps the previous folder "
+          "beside it for review. A failed or cancelled build keeps the previous output in place. "
+          "Use a dedicated local folder outside cloud sync.",
           pady=(0, 10))
 
     dest_var = tk.StringVar(value=DEFAULT_DEST)
@@ -87,14 +87,20 @@ def open_xo_builder(anchor):
     dest_var.trace_add("write", refresh_notes)
     refresh_notes()
 
-    loops_var = tk.BooleanVar(value=False)
-    loops_check = tk.Checkbutton(win, text="Include loops (XO works best with one-shots)", variable=loops_var,
-                   bg=theme["bg_dark"], fg=theme["fg_light"], selectcolor=theme["bg_field"],
-                   activebackground=theme["bg_dark"], activeforeground=theme["fg_light"],
-                   font=("Segoe UI", 9))
-    loops_check.pack(anchor="w", padx=18, pady=(8, 0))
-
     status = label("Click Scan to see what will be created.", fg=theme["fg_light"], pady=(8, 4))
+    # Scope choices appear with the scan result, so nothing has to be decided before seeing the plan.
+    scope = tk.Frame(win, bg=theme["bg_dark"])
+
+    def scope_check(text, variable):
+        return tk.Checkbutton(
+            scope, text=text, variable=variable, anchor="w", justify="left",
+            bg=theme["bg_dark"], fg=theme["fg_light"], selectcolor=theme["bg_field"],
+            activebackground=theme["bg_dark"], activeforeground=theme["fg_light"],
+            disabledforeground=theme["fg_muted"], font=("Segoe UI", 9),
+        )
+
+    loops_var = tk.BooleanVar(value=False)
+    loops_check = scope_check("Include loops (XO works best with one-shots)", loops_var)
     type_area = tk.Frame(win, bg=theme["bg_field"])
     type_area.pack(fill="both", expand=True, padx=20)
     type_scroll = tk.Scrollbar(type_area, orient="vertical")
@@ -154,7 +160,8 @@ def open_xo_builder(anchor):
     def set_busy(busy):
         state["busy"] = busy
         scan_button.config(state="disabled" if busy else "normal")
-        loops_check.configure(state="disabled" if busy else "normal")
+        for control in (loops_check,):
+            control.configure(state="disabled" if busy else "normal")
         if busy:
             state["cancel"] = False
             cancel_button.config(state="normal")
@@ -170,6 +177,21 @@ def open_xo_builder(anchor):
             return win.winfo_exists()
         except tk.TclError:
             return False
+
+    def show_scope(stats):
+        for child in scope.winfo_children():
+            child.pack_forget()
+        skipped_loops = stats.get("loops_skipped", 0)
+        if skipped_loops or loops_var.get():
+            loops_check.configure(text=(
+                f"Include the {skipped_loops:,} loops left out (XO works best with one-shots)"
+                if skipped_loops else "Include loops (XO works best with one-shots)"
+            ))
+            loops_check.pack(anchor="w")
+        if any(child.winfo_manager() for child in scope.winfo_children()):
+            scope.pack(fill="x", padx=18, pady=(0, 6), before=type_area)
+        else:
+            scope.pack_forget()
 
     def show_plan(plan, stats):
         for child in types_frame.winfo_children():
@@ -188,11 +210,12 @@ def open_xo_builder(anchor):
         total = sum(len(files) for files in plan.values())
         skipped = []
         if stats["loops_skipped"]:
-            skipped.append(f"{stats['loops_skipped']:,} loops skipped")
+            skipped.append(f"{stats['loops_skipped']:,} loops left out")
         if stats["unclassified"]:
             skipped.append(f"{stats['unclassified']:,} not recognized")
         status.config(text=f"Scan complete: found {total:,} sounds in {len(plan)} types"
                            + (f" ({', '.join(skipped)})." if skipped else "."))
+        show_scope(stats)
         if total:
             build_button.config(state="normal", bg=theme["btn_primary"], fg=theme["btn_primary_fg"])
             set_scan_primary(False)
@@ -208,18 +231,23 @@ def open_xo_builder(anchor):
             return
         set_busy(True)
         set_scan_primary(True)
-        status.config(text="Scanning your library...")
+        status.config(text="Scanning your library…")
         result = {}
 
         include_loops = loops_var.get()
         state["plan"] = None
+        state["vars"] = {}
+        for child in types_frame.winfo_children():
+            child.destroy()
+        scope.pack_forget()
 
         def work():
             try:
-                result["value"] = xo_filter.build_plan(
+                plan, stats = xo_filter.build_plan(
                     library, include_loops=include_loops,
                     should_cancel=lambda: state["cancel"])
-            except (OSError, ValueError, sqlite3.Error) as error:
+                result["value"] = (plan, stats)
+            except Exception as error:
                 result["error"] = str(error)
 
         def poll():
@@ -301,7 +329,7 @@ def open_xo_builder(anchor):
                     "linked": 0, "copied": 0, "existing": 0, "failed": 0, "cancelled": True,
                     "errors": [], "published": False, "retained_backup": None,
                 }
-            except (OSError, ValueError) as error:
+            except Exception as error:
                 result["error"] = str(error)
 
         def poll():
@@ -365,7 +393,7 @@ def open_xo_builder(anchor):
                               + "\nPrevious output was not replaced.")
                 return
             backup_note = (
-                f"\nPrevious unmanaged output retained at {outcome['retained_backup']}."
+                f"\nPrevious output retained at {outcome['retained_backup']}. Review it before removing it."
                 if outcome.get("retained_backup") else ""
             )
             status.config(

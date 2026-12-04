@@ -27,6 +27,7 @@ class PresetRoutingTests(unittest.TestCase):
             "BPM_RANGES", "DRUM_KEYWORDS", "SYNTH_EXTS", "NATIVE_EXTS",
             "IGNORED_DIRECTORIES", "SMART_LEARNING_ENABLED", "LEARNING_COUNTS",
             "LEARNED_RULE_CANDIDATES", "RULE_METADATA", "LOOP_LAYOUT",
+            "LOOP_ROLE_HINTS", "LOOP_ROLE_CANDIDATES",
         ):
             patcher = mock.patch.object(
                 sorter_engine, name, copy.deepcopy(getattr(sorter_engine, name))
@@ -93,6 +94,7 @@ class PresetRoutingTests(unittest.TestCase):
                     self.assertEqual(copy_mode, os.path.exists(os.path.join(source, filename)))
 
     def test_extension_routing_wins_over_flat_and_nested_sound_rules(self):
+        sorter_engine.DRUM_KEYWORDS = {"kick": "Kicks", "shaker": "Percussion/Shakers"}
         source = os.path.join(self.root, "incoming")
         destination = os.path.join(self.root, "library")
         os.makedirs(source)
@@ -116,7 +118,7 @@ class PresetRoutingTests(unittest.TestCase):
             with self.subTest(filename=filename):
                 self.assertEqual(os.path.join(destination, folder), records[filename]["destination"])
                 self.assertEqual(
-                    "filename_rule" if filename.endswith(".wav") else "file_extension",
+                    "filename_override" if filename.endswith(".wav") else "file_extension",
                     records[filename]["reason"],
                 )
                 self.assertEqual(
@@ -175,6 +177,116 @@ class PresetRoutingTests(unittest.TestCase):
         self.assertEqual(1, undo["restored"])
         self.assertEqual([], undo["errors"])
         self.assertTrue(os.path.exists(misplaced))
+
+    @staticmethod
+    def write_rack(path, device):
+        import gzip
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with gzip.open(path, "wb") as handle:
+            handle.write(
+                b'<?xml version="1.0" encoding="UTF-8"?>\n<Ableton MajorVersion="5">\n'
+                b"\t<GroupDevicePreset>\n\t\t<OverwriteProtectionNumber Value=\"2816\" />\n"
+                b"\t\t<Device>\n\t\t\t<" + device + b' Id="0">\n\t\t\t</' + device + b">\n"
+                b"\t\t</Device>\n\t</GroupDevicePreset>\n</Ableton>\n"
+            )
+
+    def test_organize_files_racks_by_their_type_and_can_undo(self):
+        library = os.path.join(self.root, "library")
+        flat = os.path.join(library, "Live Instrument Racks")
+        effect = os.path.join(flat, "Wash.adg")
+        instrument = os.path.join(flat, "Keys.adg")
+        unreadable = os.path.join(flat, "Broken.adg")
+        own_folder = os.path.join(library, "Presets", "Instruments", "Drum Rack", "My Kits", "Kit.adg")
+        self.write_rack(effect, b"AudioEffectGroupDevice")
+        self.write_rack(instrument, b"InstrumentGroupDevice")
+        self.write_rack(own_folder, b"DrumGroupDevice")
+        with open(unreadable, "wb") as handle:
+            handle.write(b"not a rack")
+
+        preview = self.run_sorter(library, library, preview_only=True)
+        planned = {record["source"]: record for record in preview.preview_records}
+        self.assertEqual({effect, instrument}, set(planned))
+        self.assertEqual(
+            os.path.join(library, "Presets", "Audio Effects", "Audio Effect Rack"),
+            planned[effect]["destination"],
+        )
+        self.assertEqual(
+            os.path.join(library, "Presets", "Instruments", "Instrument Rack", "Keys & Piano"),
+            planned[instrument]["destination"],
+        )
+        self.assertEqual("rack_type", planned[effect]["reason"])
+
+        moved = self.run_sorter(library, library)
+        self.assertTrue(os.path.exists(
+            os.path.join(library, "Presets", "Audio Effects", "Audio Effect Rack", "Wash.adg")))
+        self.assertTrue(os.path.exists(unreadable))
+        self.assertTrue(os.path.exists(own_folder))
+        self.assertEqual([], self.run_sorter(library, library, preview_only=True).preview_records)
+        undo = sorter_engine.undo_move_log(moved.move_log_path)
+        self.assertEqual(2, undo["restored"])
+        self.assertTrue(os.path.exists(effect) and os.path.exists(instrument))
+
+    def test_racks_get_one_clear_use_folder_and_never_guess(self):
+        import live_racks
+        effect, instrument = "AudioEffectGroupDevice", "InstrumentGroupDevice"
+        self.assertEqual(("Vocals", "name"), live_racks.rack_use(effect, "VOX - Delay and sit on top.adg"))
+        self.assertEqual("Reverb & Delay", live_racks.rack_use(effect, "Delay - creates chords.adg")[0])
+        self.assertEqual("Bass", live_racks.rack_use(instrument, "BA_ReeseBass_Skysia.adg")[0])
+        self.assertEqual("FX & Textures", live_racks.rack_use(instrument, "NOISE FX - Big subs 1.adg")[0])
+        self.assertIsNone(live_racks.rack_use(instrument, "SERUM BASS PLUCK RACK.adg")[0])
+        self.assertIsNone(live_racks.rack_use(effect, "Liposuction.adg")[0])
+        self.assertIsNone(live_racks.rack_use("DrumGroupDevice", "Bass Kit.adg")[0])
+        self.assertEqual(
+            ("Pads", "Live tags"),
+            live_racks.rack_use(instrument, "Velvet Skies.adg", ["Sounds|Pad|Ambient Pad"]),
+        )
+        self.assertIsNone(live_racks.rack_use(instrument, "Big Bass.adg", ["Sounds|Pad"])[0])
+
+    def test_racks_at_the_rack_folder_move_into_a_clear_use_folder_but_subfolders_stay(self):
+        library = os.path.join(self.root, "library")
+        rack_root = os.path.join(library, "Presets", "Audio Effects", "Audio Effect Rack")
+        loose = os.path.join(rack_root, "VOX - Space.adg")
+        unclear = os.path.join(rack_root, "Liposuction.adg")
+        mine = os.path.join(rack_root, "Favourites", "Reverb - Big.adg")
+        for path in (loose, unclear, mine):
+            self.write_rack(path, b"AudioEffectGroupDevice")
+
+        preview = self.run_sorter(library, library, preview_only=True)
+        self.assertEqual(
+            [(loose, os.path.join(rack_root, "Vocals"))],
+            [(record["source"], record["destination"]) for record in preview.preview_records],
+        )
+        moved = self.run_sorter(library, library)
+        self.assertTrue(os.path.exists(os.path.join(rack_root, "Vocals", "VOX - Space.adg")))
+        self.assertTrue(os.path.exists(unclear) and os.path.exists(mine))
+        self.assertEqual([], self.run_sorter(library, library, preview_only=True).preview_records)
+        self.assertEqual(1, sorter_engine.undo_move_log(moved.move_log_path)["restored"])
+        self.assertTrue(os.path.exists(loose))
+
+    def test_live_sounds_tag_files_an_instrument_rack_by_use(self):
+        import ableton_tags
+        library = os.path.join(self.root, "library")
+        rack = os.path.join(library, "Live Instrument Racks", "Velvet Skies.adg")
+        self.write_rack(rack, b"InstrumentGroupDevice")
+        ableton_tags.prepare_edit([rack], "Sounds|Pad").commit()
+        preview = self.run_sorter(library, library, preview_only=True)
+        self.assertEqual(
+            os.path.join(library, "Presets", "Instruments", "Instrument Rack", "Pads"),
+            preview.preview_records[0]["destination"],
+        )
+
+    def test_import_files_racks_by_type_unless_a_custom_rack_folder_is_set(self):
+        source = os.path.join(self.root, "incoming")
+        destination = os.path.join(self.root, "library")
+        self.write_rack(os.path.join(source, "Arp.adg"), b"MidiEffectGroupDevice")
+        preview = self.run_sorter(source, destination, preview_only=True)
+        self.assertEqual(
+            os.path.join(destination, "Presets", "MIDI Effects", "MIDI Effect Rack"),
+            preview.preview_records[0]["destination"],
+        )
+        sorter_engine.NATIVE_EXTS[".adg"] = "My Racks"
+        preview = self.run_sorter(source, destination, preview_only=True)
+        self.assertEqual(os.path.join(destination, "My Racks"), preview.preview_records[0]["destination"])
 
     def test_recovery_honors_custom_serum_destination(self):
         library = os.path.join(self.root, "library")
@@ -267,6 +379,10 @@ class PresetRoutingTests(unittest.TestCase):
             user / "Example Pack" / "Lead" / "Unlabeled.fxp": (b"preset", "Lead/Example Pack"),
             user / "Unsorted" / "SAVEJ NEUROBASS Growl.fxp": (b"preset", "Bass/SAVEJ"),
             user / "Unsorted" / "ATYYA_Mystery.SerumPreset": (b"preset", "Unsorted/ATYYA"),
+            user / "Bass" / "Example Pack" / "LD Bright.fxp": (b"preset", "Lead/Example Pack"),
+            user / "Unsorted" / "Black Octopus" / "SQ Triple Threat.fxp": (b"preset", "Sequence/Black Octopus"),
+            user / "Unsorted" / "Example Pack" / "BA Deep.fxp": (b"preset", "Bass/Example Pack"),
+            user / "Example Pack" / "Textures" / "Unlabeled.fxp": (b"preset", "Texture/Example Pack"),
         }
         for source, (contents, _folder) in cases.items():
             source.parent.mkdir(parents=True, exist_ok=True)
@@ -289,6 +405,50 @@ class PresetRoutingTests(unittest.TestCase):
         self.assertEqual(len(cases), sorter_engine.undo_move_log(moved.move_log_path)["restored"])
         for source, (contents, _folder) in cases.items():
             self.assertEqual(contents, source.read_bytes())
+
+    def test_nested_pack_subfolders_are_flattened_to_pack_root(self):
+        source = Path(self.root) / self.user_folder / "Example Pack" / "Bass" / "Subbank"
+        source.mkdir(parents=True)
+        preset = source / "Deep Bass.fxp"
+        preset.write_bytes(b"preset")
+
+        preview = self.run_sorter(self.root, self.root, preview_only=True)
+
+        self.assertEqual(1, len(preview.preview_records))
+        self.assertEqual(
+            Path(self.root) / self.user_folder / "Bass" / "Example Pack",
+            Path(preview.preview_records[0]["destination"]),
+        )
+
+    def test_deep_user_presets_are_flattened_with_collisions_and_undo(self):
+        library = Path(self.root) / "library"
+        user = library / self.user_folder
+        files = (
+            user / "Unsorted" / "Black Octopus" / "Toolbox Vol 2" / "PRESETS" / "SQ Triple Threat.fxp",
+            user / "Unsorted" / "Black Octopus" / "Another Pack" / "PRESETS" / "SQ Triple Threat.fxp",
+        )
+        for index, path in enumerate(files):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(f"preset {index}".encode())
+        resource = files[0].parent / "dependent sample.wav"
+        resource.write_bytes(b"resource")
+        unrelated = library / "Other" / "a" / "b" / "c" / "d" / "e" / "f" / "kick.wav"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_bytes(b"unrelated")
+        expected = user / "Sequence" / "Black Octopus"
+        preview = self.run_sorter(str(library), str(library), preview_only=True)
+        self.assertEqual(set(map(str, files)), {record["source"] for record in preview.preview_records})
+        self.assertTrue(all(Path(record["destination"]) == expected for record in preview.preview_records))
+        destinations = {Path(record["destination_path"]) for record in preview.preview_records}
+        self.assertEqual(2, len(destinations))
+
+        moved = self.run_sorter(str(library), str(library))
+        self.assertEqual({b"preset 0", b"preset 1"}, {path.read_bytes() for path in destinations})
+        self.assertEqual(b"resource", resource.read_bytes())
+        self.assertEqual(b"unrelated", unrelated.read_bytes())
+        self.assertEqual([], self.run_sorter(str(library), str(library), preview_only=True).preview_records)
+        self.assertEqual(2, sorter_engine.undo_move_log(moved.move_log_path)["restored"])
+        self.assertEqual([b"preset 0", b"preset 1"], [path.read_bytes() for path in files])
 
     def test_conflicting_or_invalid_native_metadata_is_not_guessed(self):
         self.assertEqual("Unsorted", serum_presets.category("LD Patch.SerumPreset", tags=["Bass", "Pad"]))

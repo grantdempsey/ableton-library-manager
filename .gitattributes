@@ -3,4 +3,6 @@
 *.pyw text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
-requirements-build.txt text eol=lf
+*.json text eol=lf
+requirements*.txt text eol=lf
+licenses/** text eol=lf

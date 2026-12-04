@@ -16,8 +16,16 @@ def _scope(connection, library_root):
         f"SELECT path FROM assets WHERE {clause} ORDER BY path", parameters
     ))
     folders = {root, *root.parents}
+    # Group by the raw parent text first; resolving each of ~100k paths is slow
+    # and holds the GIL long enough to stall the UI during background polls.
+    representatives = {}
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
     for path in paths:
-        folder = Path(os.path.abspath(path)).parent
+        cut = max(path.rfind(separator) for separator in separators)
+        representatives.setdefault(path[:cut] if cut >= 0 else "", path)
+    parents = {os.path.dirname(os.path.abspath(path)) for path in representatives.values()}
+    for parent in parents:
+        folder = Path(parent)
         folders.update((folder, *folder.parents))
     return paths, tuple(sorted(folders))
 
@@ -38,7 +46,12 @@ def _fingerprint(paths, folders):
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Unsupported Ableton sidecar location: {path}")
             sidecars.append((str(path), hashlib.sha256(path.read_bytes()).digest()))
-    return paths, tuple(sorted(sidecars))
+    # Renaming a Collection in Live changes Library.cfg, not any sidecar.
+    try:
+        labels = tuple(sorted(ableton_tags.read_live_collection_labels().items()))
+    except (OSError, ValueError):
+        labels = ()
+    return paths, tuple(sorted(sidecars)), labels
 
 
 @performance_log.timed("sidecar_poll", lambda result, *args, **kwargs: {
@@ -46,7 +59,7 @@ def _fingerprint(paths, folders):
     "indexed_records": len(result[1][0]), "sidecars": len(result[1][1]),
 })
 def poll_live_metadata(library_root, baseline=None, candidate=None):
-    """Waits for two identical probes, then refreshes only the manual tag cache."""
+    """Waits for two identical probes, then refreshes tags and Collections."""
     connection = sorter_engine._asset_index_connection()
     try:
         with performance_log.measure_phase("scope"):
@@ -58,10 +71,15 @@ def poll_live_metadata(library_root, baseline=None, candidate=None):
         if snapshot != candidate:
             return "pending", snapshot
         assignments = {}
+        collection_assignments = {}
+        hidden_assignments = {}
         with performance_log.measure_phase("read_assignments"):
             for folder in folders:
-                for path, tags in ableton_tags.read_folder_tags(str(folder)).items():
-                    assignments.setdefault(path, set()).update(tags)
+                for path, metadata in ableton_tags.read_folder_metadata(str(folder)).items():
+                    assignments.setdefault(path, set()).update(metadata["tags"])
+                    collection_assignments.setdefault(path, set()).update(metadata["collection_ids"])
+                    hidden_assignments.setdefault(path, set()).update(metadata["hidden_tags"])
+            collection_labels = ableton_tags.read_live_collection_labels()
         with performance_log.measure_phase("verify_snapshot"):
             stable = _fingerprint(paths, folders) == snapshot
         if not stable:
@@ -74,7 +92,10 @@ def poll_live_metadata(library_root, baseline=None, candidate=None):
             raise ValueError("Indexed paths changed during metadata refresh; retrying.")
         with performance_log.measure_phase("cache_update"):
             for path in paths:
-                sorter_engine._cache_ableton_tags(connection, path, assignments)
+                sorter_engine._cache_ableton_tags(
+                    connection, path, assignments, collection_assignments, collection_labels,
+                    hidden_assignments,
+                )
         with performance_log.measure_phase("verify_snapshot"):
             stable = _fingerprint(paths, folders) == snapshot
         if not stable:

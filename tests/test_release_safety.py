@@ -35,6 +35,7 @@ class ReleaseSafetyTests(unittest.TestCase):
             "BPM_RANGES", "DRUM_KEYWORDS", "SYNTH_EXTS", "NATIVE_EXTS",
             "IGNORED_DIRECTORIES", "RULE_METADATA", "SMART_LEARNING_ENABLED",
             "LEARNING_COUNTS", "LEARNED_RULE_CANDIDATES", "LOOP_LAYOUT",
+            "LOOP_ROLE_HINTS", "LOOP_ROLE_CANDIDATES",
             "CONFIG_LOAD_ERROR",
             "XO_CONFIG_LOAD_ERROR",
         ):
@@ -190,12 +191,23 @@ class ReleaseSafetyTests(unittest.TestCase):
         self.assertEqual(before, self.config.read_bytes())
 
     def test_home_counts_only_reviewable_candidates(self):
-        sorter_engine.LEARNED_RULE_CANDIDATES = [
-            {"count": 7, "status": "pending"},
-            {"count": 20, "status": "pending"},
-            {"count": 81, "status": "stale"},
-        ]
-        self.assertEqual(1, sorter_engine.library_status_summary()["suggestions"])
+        with mock.patch.object(sorter_engine, "ACTIVE_LIBRARY_PATH", str(self.root)):
+            sorter_engine.LEARNED_RULE_CANDIDATES = [
+                {"count": 7, "status": "pending"},
+                {"count": 20, "status": "pending"},
+                {"count": 20, "status": "pending", "library_root": str(self.root / "other")},
+                {"count": 81, "status": "stale"},
+            ]
+            sorter_engine.LOOP_ROLE_CANDIDATES = [
+                {"status": "pending", "library_root": str(self.root)},
+                {"status": "pending", "library_root": str(self.root / "other")},
+                {"status": "pending"},
+                {"status": "approved", "library_root": str(self.root)},
+            ]
+            summary = sorter_engine.library_status_summary()
+        self.assertEqual(1, summary["one_shot_suggestions"])
+        self.assertEqual(1, summary["loop_suggestions"])
+        self.assertEqual(2, summary["suggestions"])
 
     def test_broad_bass_advice_is_neutral(self):
         evidence = tag_evidence.interpret_manual_tags(["Sounds|Bass"])
@@ -227,6 +239,9 @@ class ReleaseSafetyTests(unittest.TestCase):
         destination = target_dir / source.name
         source.write_bytes(b"identical audio")
         destination.write_bytes(source.read_bytes())
+        ableton_tags.prepare_collection_edit(
+            [str(source)], ableton_tags.RED_COLLECTION_ID,
+        ).commit()
         sorter_engine.DRUM_KEYWORDS = {r"\bkick\b": "Kicks"}
         sorter_engine.RULE_METADATA = {}
         sorter_engine.index_asset(str(source), str(source_dir), "test", 1, ["favorite", "category:Incoming"])
@@ -255,7 +270,7 @@ class ReleaseSafetyTests(unittest.TestCase):
         self.assertEqual(["Character|Warm", "Drums|Kick"], ableton_tags.sample_tags(str(destination)))
         sorter_engine.remove_asset_tag(str(destination), "favorite")
         refused = sorter_engine.undo_move_log(sorter.move_log_path)
-        self.assertIn("app tags changed", refused["errors"][0])
+        self.assertIn("Live Collections changed", refused["errors"][0])
         self.assertFalse(source.exists())
         sorter_engine.add_asset_tag(str(destination), "favorite")
         result = sorter_engine.undo_move_log(sorter.move_log_path)
@@ -298,7 +313,6 @@ class ReleaseSafetyTests(unittest.TestCase):
         panel.winfo_toplevel.return_value._closing = False
         panel.active_sorter = None
         panel._undo_pending = False
-        panel._selected_scope.return_value = (False, True)
         panel.src_dir_var.get.return_value = str(self.root)
         panel.dest_dir_var.get.return_value = str(destination)
         panel.preview_only_var.get.return_value = True

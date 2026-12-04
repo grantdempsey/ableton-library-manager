@@ -38,9 +38,15 @@ class LibraryBenchmarkTests(unittest.TestCase):
                 self.library, self.index, "kick", repeats=2,
             )
         self.assertEqual(original_index, sorter_engine.ASSET_INDEX_FILE)
-        self.assertEqual(before, {
-            path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()
-        })
+        # A read-only reader of a write-ahead-logged index leaves SQLite's shared-memory file and
+        # an empty log beside it; neither holds library data.
+        sidecars = {self.root / "assets.db-shm", self.root / "assets.db-wal"}
+        after = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        self.assertEqual(b"", after.get(self.root / "assets.db-wal", b""))
+        self.assertEqual(
+            {path: data for path, data in before.items() if path not in sidecars},
+            {path: data for path, data in after.items() if path not in sidecars},
+        )
         self.assertEqual(3, report["fixture"]["indexed_sounds"])
         self.assertEqual(3, report["measurements"]["warm_search_query"]["rows_fetched"])
         self.assertEqual(2, len(report["measurements"]["unchanged_sidecar_poll"]["samples_seconds"]))

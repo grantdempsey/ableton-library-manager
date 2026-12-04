@@ -17,6 +17,7 @@ from pathlib import Path
 import sorter_engine
 import ableton_tags
 import tag_evidence
+import housekeeping
 from typing import NotRequired, TypedDict
 
 
@@ -229,10 +230,6 @@ def save_custom_types(custom):
     sorter_engine.XO_CONFIG_LOAD_ERROR = None
 
 
-def parse_keywords(text):
-    return sorted({w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) >= 2})
-
-
 def _all_types(custom):
     """Built-in types merged with custom keywords; custom-only types come first so they win ties."""
     custom = _validate_custom_types(custom)
@@ -243,11 +240,6 @@ def _all_types(custom):
     for name, words in SOUND_TYPES.items():
         merged[name] = set(words) | {word.casefold() for word in custom.get(name, ())}
     return merged
-
-
-def all_types():
-    """Returns built-in types merged with the validated user keywords."""
-    return _all_types(load_custom_types())
 
 
 def _rebuild_custom_types(custom):
@@ -281,6 +273,7 @@ def suggest_types(library_root, min_files=25, should_cancel=None, include_loops=
     counts, examples, loop_counts, total = {}, {}, {}, 0
     excluded = set()
     manual_loops = set()
+    ignored_names = sorter_engine.ignored_directory_names()
     if use_live_tags:
         plan, stats = build_plan(
             library_root, include_loops=include_loops, should_cancel=should_cancel, use_live_tags=True
@@ -294,7 +287,7 @@ def suggest_types(library_root, min_files=25, should_cancel=None, include_loops=
     for dirpath, dirnames, filenames in os.walk(library_root, onerror=_raise_walk_error):
         if should_cancel and should_cancel():
             break
-        dirnames[:] = [d for d in dirnames if d not in sorter_engine.IGNORED_DIRECTORIES]
+        dirnames[:] = [d for d in dirnames if d.casefold() not in ignored_names]
         for filename in filenames:
             if ableton_tags.is_metadata_stub(filename):
                 continue
@@ -322,10 +315,18 @@ def suggest_types(library_root, min_files=25, should_cancel=None, include_loops=
     ]
 
 
+def filename_words(text):
+    """Splits a name on punctuation and camelCase into lowercase words."""
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
 def _tokens(text):
     """Splits on punctuation and camelCase, and collapses adjacent words (hi hat -> hihat)."""
-    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
-    words = re.findall(r"[a-z0-9]+", text.lower())
+    return _expand_words(filename_words(text))
+
+
+def _expand_words(words):
     out = []
     for i, word in enumerate(words):
         out.append(word)
@@ -348,10 +349,45 @@ def _organized_category(parts):
         len(parts) >= 4
         and parts[0].casefold() == "samples"
         and parts[1].casefold() == "one-shots"
-        and parts[2].casefold() != "other one-shots"
+        and parts[2].casefold() not in sorter_engine.ONE_SHOT_REVIEW_FOLDERS
     ):
         return _validated_type_folder(parts[2])
     return None
+
+
+def strong_type(words):
+    """The sound type that non-weak words point to, or None when they don't point anywhere."""
+    scores = {}
+    _score_tokens([token for token in _expand_words(words) if token not in WEAK_TOKENS], 2.0, scores)
+    if not scores:
+        return None
+    return max(scores, key=lambda name: (scores[name], -_TYPE_ORDER[name]))
+
+
+def word_type(word):
+    """The single sound type a vocabulary word names, or None when it is weak, unknown or ambiguous."""
+    types = set(_TOKEN_TYPE.get(word, ()))
+    return next(iter(types)) if len(types) == 1 and word not in WEAK_TOKENS else None
+
+
+def looks_like_pack_name(word, filenames):
+    """True when a word starts most of its names and is followed by varied words, as pack prefixes are.
+
+    "KVIP_Real_Claps", "KVIP_BassTabla" and "KVIP_Afro_Shakere" share only the pack name;
+    "Quasar 01", "Quasar 02" are one sound name followed by numbers.
+    """
+    filenames = list(filenames)
+    leading = 0
+    next_words = set()
+    for name in filenames:
+        words = filename_words(os.path.splitext(os.path.basename(name))[0])
+        if words[:1] != [word]:
+            continue
+        leading += 1
+        following = next((item for item in words[1:] if not item.isdigit()), None)
+        if following is not None:
+            next_words.add(following)
+    return bool(filenames) and leading * 2 >= len(filenames) and len(next_words) >= 3
 
 
 def classify(path, library_root):
@@ -382,10 +418,11 @@ def build_plan(library_root, include_loops=False, selected_types=None, should_ca
     plan = {}
     stats: XoPlanStats = {"scanned": 0, "unclassified": 0, "loops_skipped": 0}
     paths = []
+    ignored_names = sorter_engine.ignored_directory_names()
     for dirpath, dirnames, filenames in os.walk(library_root, onerror=_raise_walk_error):
         if should_cancel and should_cancel():
             break
-        dirnames[:] = [d for d in dirnames if d not in sorter_engine.IGNORED_DIRECTORIES]
+        dirnames[:] = [d for d in dirnames if d.casefold() not in ignored_names]
         for filename in filenames:
             if ableton_tags.is_metadata_stub(filename):
                 continue
@@ -472,48 +509,8 @@ def _unique_name(dest_dir, source):
 
 _OUTPUT_MANIFEST = ".alm-xo-output.json"
 
-if os.name == "nt":
-    import ctypes
-    from ctypes import wintypes
-
-    class _OutputFileBasicInfo(ctypes.Structure):
-        _fields_ = [
-            ("creation", ctypes.c_longlong), ("access", ctypes.c_longlong),
-            ("write", ctypes.c_longlong), ("change", ctypes.c_longlong),
-            ("attributes", wintypes.DWORD),
-        ]
-
-    _output_kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    _output_kernel.CreateFileW.argtypes = (
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-    )
-    _output_kernel.CreateFileW.restype = wintypes.HANDLE
-    _output_kernel.GetFileInformationByHandleEx.argtypes = (
-        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
-    )
-    _output_kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
-    _output_kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    _output_kernel.CloseHandle.restype = wintypes.BOOL
-
-
 def _output_file_identity(path):
-    info = path.stat()
-    change_time = info.st_ctime_ns
-    if os.name == "nt":
-        # Windows st_ctime is creation time; use the filesystem's change clock for hash reuse.
-        handle = _output_kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0, None)
-        if handle == wintypes.HANDLE(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            basic = _OutputFileBasicInfo()
-            if not _output_kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
-                raise ctypes.WinError(ctypes.get_last_error())
-            change_time = basic.change
-        finally:
-            if not _output_kernel.CloseHandle(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change_time)
+    return housekeeping.file_cache_identity(path)
 
 
 class BuildCancelled(Exception):
@@ -702,6 +699,10 @@ def rebuild_folder(plan, dest_root, library_root, progress=None, should_cancel=N
             return result
         if status:
             status("Switching to the verified replacement…")
+        if review_output_destination(
+            destination, library_root, digest_cache=digest_cache, status=status,
+        ) != reviewed:
+            raise ValueError("XO output changed before replacement. Existing output was not replaced.")
         if reviewed["exists"]:
             backup = destination.with_name(destination.name + ".previous-" + uuid.uuid4().hex)
             destination.rename(backup)
@@ -718,14 +719,7 @@ def rebuild_folder(plan, dest_root, library_root, progress=None, should_cancel=N
         published = True
         result["published"] = True
         if backup is not None:
-            if nonempty and not reviewed["managed"]:
-                result["retained_backup"] = str(backup)
-            else:
-                try:
-                    _remove_output_snapshot(backup, reviewed["snapshot"], digest_cache=digest_cache, status=status)
-                except (OSError, ValueError) as error:
-                    raise OSError(f"New XO output is ready, but previous-output cleanup failed: "
-                                  f"{error}. Review {backup}.") from error
+            result["retained_backup"] = str(backup)
         return result
     except BuildCancelled:
         return {

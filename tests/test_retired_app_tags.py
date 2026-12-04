@@ -18,6 +18,12 @@ class RetiredAppTagsTests(unittest.TestCase):
         patcher = mock.patch.object(sorter_engine, "ASSET_INDEX_FILE", os.path.join(self.root, "index.db"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        labels_patcher = mock.patch.object(
+            ableton_tags, "read_live_collection_labels",
+            return_value={ableton_tags.RED_COLLECTION_ID: "Favorites"},
+        )
+        labels_patcher.start()
+        self.addCleanup(labels_patcher.stop)
         self.sample = os.path.join(self.root, "kick.wav")
         with open(self.sample, "wb") as handle:
             handle.write(b"unchanged audio")
@@ -36,7 +42,10 @@ class RetiredAppTagsTests(unittest.TestCase):
         ableton_tags.prepare_edit([self.sample], "Genres|Live").commit()
         sorter_engine.refresh_live_tag_cache([self.sample])
         sorter_engine.add_asset_tag(self.sample, "favorite")
-        visible = ["ableton:Genres|Live", "category:Kicks", "favorite", "name:kick"]
+        visible = [
+            "ableton:Genres|Live", "category:Kicks", "collection:Favorites",
+            "favorite", "name:kick",
+        ]
         self.assertEqual(visible, sorter_engine.get_asset_tags(self.sample))
         record = sorter_engine.get_indexed_asset(self.sample)
         self.assertEqual(visible, record["tags"])
@@ -46,7 +55,13 @@ class RetiredAppTagsTests(unittest.TestCase):
         self.assertEqual(visible, sorter_engine.list_indexed_assets(library_root=self.root)[0]["tags"])
         self.assertEqual(visible, [tag for tag, _count in sorter_engine.list_indexed_tags(self.root)])
         self.assertEqual(
-            {"live_counts": {"Genres|Live": 1}, "generated_counts": {"category:Kicks": 1, "name:kick": 1}},
+            {
+                "live_counts": {"Genres|Live": 1},
+                "manual_live_counts": {"Genres|Live": 1},
+                "conflicting_live_counts": {},
+                "generated_counts": {"category:Kicks": 1, "name:kick": 1},
+                "collection_counts": {"Favorites": 1},
+            },
             sorter_engine.summarize_asset_selection([self.sample])
         )
         for search in ("legacy-label", "tag:legacy-label", "anytag:legacy-label", "type:loop"):
@@ -91,6 +106,40 @@ class RetiredAppTagsTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_legacy_app_favorites_stay_hidden_until_changed_in_live(self):
+        connection = sorter_engine._asset_index_connection()
+        try:
+            connection.execute(
+                "INSERT INTO asset_tags VALUES (?, 'favorite', 1, 'personal')",
+                (self.sample,),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        self.assertNotIn("favorite", sorter_engine.get_asset_tags(self.sample))
+        self.assertEqual(0, sorter_engine.count_indexed_assets(favorites_only=True))
+        connection = sorter_engine._asset_index_connection()
+        try:
+            self.assertEqual(
+                [(1, "personal")],
+                connection.execute(
+                    "SELECT enabled, source FROM asset_tags "
+                    "WHERE asset_path = ? AND tag = 'favorite'",
+                    (self.sample,),
+                ).fetchall(),
+            )
+        finally:
+            connection.close()
+        sorter_engine.add_asset_tag(self.sample, "favorite")
+        self.assertIn("favorite", sorter_engine.get_asset_tags(self.sample))
+        self.assertEqual(
+            [ableton_tags.RED_COLLECTION_ID],
+            ableton_tags.read_sample_collection_ids([self.sample])[
+                os.path.normcase(os.path.abspath(self.sample))
+            ],
+        )
+
     def test_xo_does_not_consult_legacy_type_or_instrument_overrides(self):
         with mock.patch.object(xo_filter, "apply_custom_types"):
             plan, stats = xo_filter.build_plan(self.root)
@@ -115,7 +164,7 @@ class RetiredAppTagsTests(unittest.TestCase):
             os.path.join(destination, "Samples", "One-Shots", "Kicks"),
             sorter.preview_records[0]["destination"]
         )
-        self.assertEqual("filename_rule", sorter.preview_records[0]["reason"])
+        self.assertEqual("filename_override", sorter.preview_records[0]["reason"])
 
     def test_file_move_keeps_dormant_rows_without_exposing_them(self):
         moved = os.path.join(self.root, "moved.wav")
@@ -142,7 +191,10 @@ class RetiredAppTagsTests(unittest.TestCase):
     def test_generated_tag_enable_state_and_favorites_remain_supported(self):
         sorter_engine.set_asset_tag_enabled(self.sample, "name:kick", False)
         sorter_engine.add_asset_tag(self.sample, "favorite")
-        self.assertEqual(["category:Kicks", "favorite"], sorter_engine.get_asset_tags(self.sample))
+        self.assertEqual(
+            ["category:Kicks", "collection:Favorites", "favorite"],
+            sorter_engine.get_asset_tags(self.sample),
+        )
         sorter_engine.set_asset_tag_enabled(self.sample, "name:kick", True)
         sorter_engine.remove_asset_tag(self.sample, "favorite")
         self.assertEqual(["category:Kicks", "name:kick"], sorter_engine.get_asset_tags(self.sample))

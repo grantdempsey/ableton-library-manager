@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import platform
+import re
 import threading
 import time
 import uuid
@@ -35,8 +36,8 @@ def log_directory():
     return Path(sorter_engine.ASSET_INDEX_FILE).absolute().parent / "performance_logs"
 
 
-def record(operation, started, *, outcome="completed", error_type=None, **metrics):
-    """Append scalar measurements; logging failures never interrupt library work."""
+def record(operation, started, *, outcome="completed", error_type=None, error_module=None, **metrics):
+    """Append scalar measurements; return whether the record was saved."""
     elapsed = max(0.0, time.perf_counter() - started)
     payload = {
         "version": 1, "session": SESSION_ID,
@@ -50,6 +51,9 @@ def record(operation, started, *, outcome="completed", error_type=None, **metric
     })
     if error_type is not None:
         payload["error_type"] = error_type
+    if isinstance(error_module, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{0,127}", error_module):
+        payload["error_module"] = error_module
+    saved = False
     try:
         contents = json.dumps(payload, allow_nan=False) + "\n"
         with _LOCK:
@@ -68,12 +72,14 @@ def record(operation, started, *, outcome="completed", error_type=None, **metric
                     os.replace(path, path.with_suffix(".jsonl.previous"))
                 with path.open("a", encoding="utf-8") as handle:
                     handle.write(contents)
+                saved = True
             if directory not in _MAINTAINED_DIRECTORIES:
                 for error in housekeeping.retain_performance_logs(directory):
                     logging.getLogger(__name__).warning("Performance log retention: %s", error)
                 _MAINTAINED_DIRECTORIES.add(directory)
     except (OSError, TypeError, ValueError) as error:
         logging.getLogger(__name__).warning("Could not save local performance measurements: %s", error)
+    return saved
 
 
 @contextmanager

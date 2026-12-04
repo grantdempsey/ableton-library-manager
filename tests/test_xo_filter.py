@@ -18,6 +18,19 @@ class XoFilterTests(unittest.TestCase):
             handle.write(data)
         return path
 
+    def test_scans_ignore_folder_names_regardless_of_capitalization(self):
+        self._make(os.path.join("Vendor", "quasar.wav"))
+        self._make(os.path.join("Other", "nebula.wav"))
+        with mock.patch.object(xo_filter.sorter_engine, "IGNORED_DIRECTORIES", []):
+            self.assertIn("quasar", {
+                item["word"] for item in xo_filter.suggest_types(self.root, min_files=1)
+            })
+        with mock.patch.object(xo_filter.sorter_engine, "IGNORED_DIRECTORIES", ["vendor"]):
+            plan, stats = xo_filter.build_plan(self.root)
+            self.assertEqual({}, plan)
+            self.assertEqual(1, stats["scanned"])
+            self.assertEqual([], xo_filter.suggest_types(self.root, min_files=1))
+
     def test_containment_compares_resolved_aliases_on_both_sides(self):
         source = self._make("Samples/kick.wav")
         alias = os.path.join(self.root, "alias", "kick.wav")
@@ -41,7 +54,7 @@ class XoFilterTests(unittest.TestCase):
             self.assertFalse((output / "Old Kicks").exists())
             self.assertEqual(b"original", (output / "Kicks" / "kick.wav").read_bytes())
             self.assertEqual(b"original", Path(source).read_bytes())
-            self.assertEqual(["XO"], os.listdir(parent))
+            self.assertEqual({"XO", Path(second["retained_backup"]).name}, set(os.listdir(parent)))
 
     def test_rebuild_failure_and_cancellation_preserve_previous_output(self):
         source = self._make("Samples/kick.wav", b"original")
@@ -97,6 +110,31 @@ class XoFilterTests(unittest.TestCase):
                 )
             self.assertEqual(b"external", (output / "added.txt").read_bytes())
 
+    def test_rebuild_retains_managed_output_for_safe_manual_review(self):
+        source = self._make("Samples/kick.wav", b"original")
+        with tempfile.TemporaryDirectory() as parent:
+            output = Path(parent) / "XO"
+            xo_filter.rebuild_folder({"Old": [source]}, output, self.root)
+            result = xo_filter.rebuild_folder({"New": [source]}, output, self.root)
+            backup = Path(result["retained_backup"])
+            self.assertEqual(b"original", (backup / "Old" / "kick.wav").read_bytes())
+            self.assertEqual(b"original", (output / "New" / "kick.wav").read_bytes())
+
+    def test_change_at_publish_boundary_is_not_replaced(self):
+        source = self._make("Samples/kick.wav")
+        with tempfile.TemporaryDirectory() as parent:
+            output = Path(parent) / "XO"
+            xo_filter.rebuild_folder({"Old": [source]}, output, self.root)
+
+            def change_output(text):
+                if text.startswith("Switching"):
+                    (output / "manual.txt").write_bytes(b"keep")
+
+            with self.assertRaisesRegex(ValueError, "changed"):
+                xo_filter.rebuild_folder({"New": [source]}, output, self.root, status=change_output)
+            self.assertEqual(b"keep", (output / "manual.txt").read_bytes())
+            self.assertTrue((output / "Old" / "kick.wav").exists())
+
     def test_rebuild_refuses_overlap_standard_folders_and_linked_output(self):
         with self.assertRaisesRegex(ValueError, "overlap"):
             xo_filter.review_output_destination(Path(self.root) / "XO", self.root)
@@ -148,7 +186,7 @@ class XoFilterTests(unittest.TestCase):
             self.assertTrue(result["published"])
             self.assertLessEqual(len(reads), 2)
             for phase in ("Checking previous output", "Creating replacement", "Verifying replacement",
-                          "Switching", "Removing previous output"):
+                          "Switching"):
                 self.assertTrue(any(phase in message for message in messages), phase)
 
     def test_snapshot_cache_rechecks_modified_file_and_hashing_is_cancellable(self):
@@ -245,7 +283,8 @@ class XoFilterTests(unittest.TestCase):
         for filename, category in examples.items():
             organized = self._make(os.path.join("Samples", "One-Shots", category, filename))
             fallback = self._make(os.path.join("Samples", "One-Shots", "Other One-Shots", filename))
-            expected.setdefault(category, set()).update((organized, fallback))
+            review = self._make(os.path.join("Samples", "One-Shots", "Needs review", filename))
+            expected.setdefault(category, set()).update((organized, fallback, review))
         plan, _ = xo_filter.build_plan(self.root)
         self.assertEqual(expected, {category: set(files) for category, files in plan.items()})
         selected, _ = xo_filter.build_plan(self.root, selected_types={"808 Sub Bass", "Cymbals & Crashes"})
@@ -463,6 +502,7 @@ class XoFilterTests(unittest.TestCase):
             "BPM_RANGES", "DRUM_KEYWORDS", "SYNTH_EXTS", "NATIVE_EXTS",
             "IGNORED_DIRECTORIES", "RULE_METADATA", "SMART_LEARNING_ENABLED",
             "LEARNING_COUNTS", "LEARNED_RULE_CANDIDATES", "LOOP_LAYOUT",
+            "LOOP_ROLE_HINTS", "LOOP_ROLE_CANDIDATES",
             "ACTIVE_LIBRARY_PATH", "CONFIG_LOAD_ERROR", "XO_CONFIG_LOAD_ERROR",
         ):
             self.addCleanup(setattr, xo_filter.sorter_engine, name,

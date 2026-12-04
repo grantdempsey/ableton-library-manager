@@ -139,6 +139,66 @@ else:
         self.assertFalse(self.source.exists())
         self.assertEqual([], self.journals())
 
+    def test_committed_recovery_rejects_byte_identical_replacement_destination(self):
+        self.crash("committed")
+        journal_path = Path(self.journals()[0])
+        journal = json.loads(journal_path.read_text())
+        staged_copy = Path(journal["stage"])
+        self.assertTrue(staged_copy.exists())
+
+        self.destination.unlink()
+        self.destination.write_bytes(b"audio" * 100)
+
+        result = ableton_tags.recover_transfers([str(journal_path)])
+        self.assertEqual(0, result["recovered"])
+        self.assertIn("identity", result["errors"][0].lower())
+        self.assertTrue(journal_path.exists())
+        self.assertTrue(staged_copy.exists())
+        self.assertEqual(b"audio" * 100, self.destination.read_bytes())
+
+    def test_failed_transfer_validation_removes_untouched_prepared_journal(self):
+        planned_identity = ableton_tags._transfer_identity(str(self.source))
+        replacement = self.source.with_suffix(".replacement")
+        replacement.write_bytes(b"replacement audio")
+        self.source.unlink()
+        replacement.rename(self.source)
+
+        def validate(journal, outcome):
+            if outcome == "validate" and any(
+                    journal["source_identity"][key] != planned_identity[key]
+                    for key in ("size", "sha256")):
+                raise ValueError("Source changed after sorter identity check")
+
+        with self.assertRaisesRegex(ValueError, "Source changed after sorter identity check"):
+            ableton_tags.transfer_sample(
+                str(self.source), str(self.destination), application={},
+                reconcile=validate,
+            )
+
+        self.assertEqual(b"replacement audio", self.source.read_bytes())
+        self.assertFalse(self.destination.exists())
+        self.assertEqual([], self.journals())
+        ableton_tags.transfer_sample(str(self.source), str(self.destination))
+        self.assertEqual(b"replacement audio", self.destination.read_bytes())
+        self.assertFalse(self.source.exists())
+
+    def test_validation_failure_keeps_journal_when_a_stage_appears(self):
+        def validate(journal, outcome):
+            if outcome == "validate":
+                Path(journal["stage"]).write_bytes(b"external")
+                raise ValueError("Validation failed")
+
+        with self.assertRaisesRegex(OSError, "could not be safely removed"):
+            ableton_tags.transfer_sample(
+                str(self.source), str(self.destination), application={},
+                reconcile=validate,
+            )
+        journal_path = Path(self.journals()[0])
+        journal = json.loads(journal_path.read_text())
+        self.assertEqual(b"external", Path(journal["stage"]).read_bytes())
+        self.assertTrue(self.source.exists())
+        self.assertFalse(self.destination.exists())
+
     def test_interrupted_committed_cleanup_keeps_destination(self):
         self.crash("cleanup_stage_removed")
         self.assertFalse(self.source.exists())

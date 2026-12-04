@@ -75,7 +75,7 @@ def _populate_index(library, real_sample, indexed_files):
             path, filename, 1, now, destination, "benchmark", 1.0, "benchmark",
         ))
         if index % 10 == 0:
-            tags.append((path, "favorite", 1, "personal"))
+            tags.append((path, "favorite", 1, "collection"))
     with connection:
         connection.executemany(
             "INSERT INTO assets "

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import uuid
+from importlib.metadata import distribution
 
 import build_info
 import housekeeping
@@ -36,6 +37,38 @@ def run_production_compiler_pipeline():
             identity = build_info.create_metadata(root)
             metadata_file = candidate / "build_info.json"
             metadata_file.write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+            audio_distribution = distribution("soundfile")
+            audio_license_files = {
+                item.name.lower(): Path(audio_distribution.locate_file(item))
+                for item in audio_distribution.files or ()
+                if item.name.lower() in {"copying", "license", "license_notes.md"}
+            }
+            required_audio_licenses = {"copying", "license", "license_notes.md"}
+            if required_audio_licenses - audio_license_files.keys():
+                raise RuntimeError("SoundFile/libSndFile license files are missing")
+            playback_distribution = distribution("sounddevice")
+            playback_licenses = [
+                Path(playback_distribution.locate_file(item))
+                for item in playback_distribution.files or ()
+                if item.name.lower() == "license"
+            ]
+            if len(playback_licenses) != 1 or not playback_licenses[0].is_file():
+                raise RuntimeError("SoundDevice license file is missing")
+            listening_distribution = distribution("onnxruntime")
+            listening_license_files = [
+                Path(listening_distribution.locate_file(item))
+                for item in listening_distribution.files or ()
+                if item.name.lower() in {"license", "thirdpartynotices.txt"}
+            ]
+            if len(listening_license_files) != 2:
+                raise RuntimeError("ONNX Runtime license files are missing")
+            # Ship the verified listening model so fingerprinting runs without a download.
+            import sound_match
+            listening_model = Path(sound_match.downloaded_model_path())
+            if not sound_match.model_ready() or Path(sound_match.model_path()) != listening_model:
+                sound_match.download_model()
+            if not sound_match.verify_model_file(listening_model):
+                raise RuntimeError("The audio analysis model is damaged or incomplete; replace it before rebuilding")
             command = [
                 sys.executable, "-m", "PyInstaller", "--onedir", "--windowed",
                 "--name=AbletonLibraryManager",
@@ -43,9 +76,34 @@ def run_production_compiler_pipeline():
                 "--workpath", str(candidate / "work"),
                 "--specpath", str(candidate),
                 "--add-data", f"{root / 'README.md'}{os.pathsep}.",
+                "--add-data", f"{root / 'USER-GUIDE.md'}{os.pathsep}.",
+                "--add-data", f"{root / 'audio_category_references.json'}{os.pathsep}.",
                 "--add-data", f"{metadata_file}{os.pathsep}.",
-                str(root / "AbletonLibraryManager.pyw"),
+                "--add-data", f"{listening_model}{os.pathsep}{sound_match.MODEL_BUNDLE_FOLDER}",
+                "--add-data", f"{root / 'licenses' / 'clap-model'}{os.pathsep}licenses/clap-model",
+                "--hidden-import", "soundfile",
+                "--collect-all", "_soundfile_data",
+                "--hidden-import", "sounddevice",
+                "--additional-hooks-dir", str(root / "hooks"),
+                "--add-data", f"{playback_licenses[0]}{os.pathsep}licenses/sounddevice",
+                "--add-data", f"{root / 'licenses' / 'portaudio'}{os.pathsep}licenses/portaudio",
+                "--hidden-import", "numpy",
+                "--hidden-import", "onnxruntime",
+                "--collect-binaries", "onnxruntime",
             ]
+            for license_file in listening_license_files:
+                if not license_file.is_file():
+                    raise RuntimeError(f"ONNX Runtime license file is missing: {license_file}")
+                command.extend([
+                    "--add-data", f"{license_file}{os.pathsep}licenses/onnxruntime",
+                ])
+            for license_file in audio_license_files.values():
+                if not license_file.is_file():
+                    raise RuntimeError(f"SoundFile/libSndFile license file is missing: {license_file}")
+                command.extend([
+                    "--add-data", f"{license_file}{os.pathsep}licenses",
+                ])
+            command.append(str(root / "AbletonLibraryManager.pyw"))
             print(f"Building isolated candidate at {candidate}", flush=True)
             compiler = subprocess.Popen(command, cwd=root)
             compiler_pid = compiler.pid

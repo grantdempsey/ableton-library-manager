@@ -268,7 +268,6 @@ class LibraryJobTests(unittest.TestCase):
             panel.dest_dir_var.get.return_value = os.path.join(scratch, "new")
             panel.active_sorter = None
             panel._undo_pending = False
-            panel._selected_scope.return_value = (False, True)
             with mock.patch("gui_theme.messagebox.showwarning") as notice, mock.patch(
                 "tab_import.ParallelLibrarySorter"
             ) as worker:
@@ -308,7 +307,7 @@ class LibraryJobTests(unittest.TestCase):
         with self.jobs.claim("Recovery"), mock.patch("gui_theme.messagebox.showwarning"), mock.patch.object(
             sorter_engine, "bulk_update_asset_tags"
         ) as write:
-            self.assertFalse(TagsTab._update_selected_tag(panel, "favorite"))
+            self.assertFalse(TagsTab._update_favorites(panel, ["sample.wav"]))
         write.assert_not_called()
 
     def test_monitor_defers_silently_while_other_job_owns_library(self):
@@ -370,6 +369,7 @@ class LibraryJobTests(unittest.TestCase):
                     panel.winfo_toplevel.return_value._closing = False
                     panel._metadata_queue = None
                     panel._live_refresh_queue = None
+                    panel._catalog_queue = None
                     panel._live_batch_dialog = None
                     panel._refresh_running = False
                     panel._library_work_results = queue.Queue()

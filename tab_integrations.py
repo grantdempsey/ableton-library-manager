@@ -25,12 +25,13 @@ class IntegrationsTab(ttk.Frame):
         xo_group.pack(fill="x", padx=15, pady=(0, 10))
         tk.Label(
             xo_group,
-            text="Keep your library's one-shot categories in a folder you can add to XO.\n\n"
-                 "Originals stay put; output uses hard links or copies. Links share contents, "
-                 "so they are not backups. Choose a folder outside OneDrive.\n"
-                 "Successful rebuilds replace managed output and remove old groups. "
-                 "Older unmarked folders require confirmation and are kept as backups. "
-                 "Add the output in XO and verify the sounds.",
+            text="Make a folder of your one-shots, grouped by sound type, that you can add to XO.\n\n"
+                 "Your original sounds stay where they are. The XO folder shares their files (or holds "
+                 "copies), so it is not a backup. Choose a folder outside OneDrive.\n"
+                 "Building again refreshes the folder this app made. If an unmanaged folder already has "
+                 "files, you are asked before it is replaced. Previous output is kept beside the new folder "
+                 "for review after every replacement. "
+                 "Then add the folder in XO and check the sounds.",
             bg=theme["bg_dark"], fg=theme["fg_muted"],
             justify="left", anchor="w", wraplength=850
         ).pack(fill="x", padx=12, pady=(10, 8))

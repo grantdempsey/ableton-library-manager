@@ -11,6 +11,51 @@ import sys
 import time
 import uuid
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [
+            ("creation", ctypes.c_longlong), ("access", ctypes.c_longlong),
+            ("write", ctypes.c_longlong), ("change", ctypes.c_longlong),
+            ("attributes", wintypes.DWORD),
+        ]
+
+    _file_kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    _file_kernel.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    )
+    _file_kernel.CreateFileW.restype = wintypes.HANDLE
+    _file_kernel.GetFileInformationByHandleEx.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    )
+    _file_kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    _file_kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _file_kernel.CloseHandle.restype = wintypes.BOOL
+
+
+def file_cache_identity(path):
+    """Include the filesystem change clock when reusing content checks."""
+    path = Path(path)
+    info = path.stat()
+    change_time = info.st_ctime_ns
+    if os.name == "nt":
+        # Windows st_ctime is creation time, not the filesystem's change clock.
+        handle = _file_kernel.CreateFileW(str(path), 0x80, 7, None, 3, 0, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            basic = _FileBasicInfo()
+            if not _file_kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            change_time = basic.change
+        finally:
+            if not _file_kernel.CloseHandle(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, change_time)
+
 
 LOG_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 LOG_MAX_BYTES = 50 * 1024 * 1024
@@ -373,6 +418,33 @@ def clean_candidates(output_root, *, now=None, max_age=CANDIDATE_MAX_AGE_SECONDS
     return removed, blocked
 
 
+def _library_zip_backup_files(library_path):
+    if not library_path or not os.path.isabs(library_path):
+        raise ValueError("Choose a library to check its backups.")
+    backup_dir = Path(library_path).parent / "Ableton Library Backups"
+    try:
+        info = backup_dir.lstat()
+    except FileNotFoundError:
+        return []
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise OSError("linked backup directory skipped")
+    return [path for path in backup_dir.iterdir()
+            if path.name.startswith("User_Library_Backup_") and path.suffix.lower() == ".zip"]
+
+
+def library_zip_backup_usage(library_path):
+    """Measure ZIP backups in the folder beside a library without following links."""
+    files = _library_zip_backup_files(library_path)
+    total = 0
+    for path in files:
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+                or not stat.S_ISREG(info.st_mode)):
+            raise OSError(f"Cannot measure backup: {path}")
+        total += info.st_size
+    return {"copies": len(files), "bytes": total}
+
+
 def storage_summary(*, build_root=None, library_path=None):
     """Count known local state without following links or changing any files."""
     root = profile_directory()
@@ -440,17 +512,10 @@ def storage_summary(*, build_root=None, library_path=None):
         backup_dir = Path(library_path).parent / "Ableton Library Backups"
         total = 0
         try:
-            info = backup_dir.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                raise OSError("linked backup directory skipped")
-            for path in backup_dir.iterdir():
-                if path.name.startswith("User_Library_Backup_") and path.suffix.lower() == ".zip":
-                    total += count(path)
+            for path in _library_zip_backup_files(library_path):
+                total += count(path)
             results["Library ZIP backups"] = total
-            notes.append(f"Library ZIP backups: {backup_dir} (selected library only).")
-        except FileNotFoundError:
-            results["Library ZIP backups"] = 0
-            notes.append(f"Library ZIP backups: {backup_dir} (selected library only; directory absent).")
+            notes.append(f"Library ZIP backups: {backup_dir} (may include other libraries beside it).")
         except OSError as error:
             results["Library ZIP backups"] = None
             errors.append(f"{backup_dir}: {error}")

@@ -1,13 +1,17 @@
 import copy
+import datetime
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import ableton_tags
+from job_progress import JobOutcome, JobResult
 import sorter_engine
 from tab_organize import OrganizeTab
 
@@ -38,7 +42,223 @@ class SafetyStabilizationTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_config_rejects_escaping_routes_for_all_routing_maps(self):
+    def test_path_validation_reads_each_component_once_and_checks_again_next_time(self):
+        path = self.root / "sound.wav"
+        path.write_bytes(b"audio")
+        original = Path.lstat
+        with (
+            mock.patch.object(Path, "lstat", autospec=True, side_effect=original) as inspect,
+            mock.patch.object(Path, "is_symlink", autospec=True, side_effect=Path.is_symlink) as links,
+            mock.patch.object(os.path, "lexists", wraps=os.path.lexists) as existence,
+        ):
+            sorter_engine._check_unlinked_path(path)
+            sorter_engine._check_unlinked_path(path)
+        self.assertEqual(
+            [mock.call(part) for part in (path, *path.parents)] * 2,
+            inspect.call_args_list,
+        )
+        links.assert_not_called()
+        existence.assert_not_called()
+
+    def test_path_validation_rejects_linked_ancestors_and_propagates_access_errors(self):
+        path = self.root / "sound.wav"
+        original = Path.lstat
+        def linked_parent(part):
+            if part == self.root:
+                return SimpleNamespace(st_mode=stat.S_IFLNK, st_reparse_tag=0)
+            return original(part)
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=linked_parent):
+            with self.assertRaisesRegex(ValueError, "Linked paths are not supported"):
+                sorter_engine._check_unlinked_path(path)
+        with mock.patch.object(Path, "lstat", side_effect=PermissionError("Access denied")):
+            with self.assertRaisesRegex(PermissionError, "Access denied"):
+                sorter_engine._check_unlinked_path(path)
+        sorter_engine._check_unlinked_path(self.root / "missing" / "sound.wav")
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction check")
+    def test_path_validation_rejects_junctions(self):
+        path = self.root / "sound.wav"
+        with mock.patch.object(Path, "lstat", return_value=SimpleNamespace(
+            st_mode=stat.S_IFDIR, st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT,
+        )):
+            with self.assertRaisesRegex(ValueError, "Linked paths are not supported"):
+                sorter_engine._check_unlinked_path(path)
+
+    def test_clear_resolved_move_history_preserves_pending_and_recovery_files(self):
+        logs = Path(sorter_engine._move_log_dir())
+        logs.mkdir()
+        history_record = {
+            "undo_complete": True,
+            "source": str(self.root / "source.wav"),
+            "destination": str(self.root / "destination.wav"),
+        }
+        completed = logs / "moves_completed.jsonl"
+        completed.write_text(json.dumps(history_record) + "\n", encoding="utf-8")
+        undone = logs / "moves_undone.jsonl.undone"
+        undone.write_text(json.dumps(history_record) + "\n", encoding="utf-8")
+        pending = logs / "moves_pending.jsonl"
+        pending.write_text(json.dumps({"undo_complete": False}) + "\n", encoding="utf-8")
+        recovery_log = logs / "moves_with_recovery.jsonl.undone"
+        recovery_source = self.root / "source.wav"
+        recovery_destination = self.root / "destination.wav"
+        recovery_log.write_text(json.dumps({
+            "undo_complete": True,
+            "source": str(recovery_source),
+            "destination": str(recovery_destination),
+        }) + "\n", encoding="utf-8")
+        recovery_folder = (
+            self.root / "Ableton Folder Info" / ableton_tags._RECOVERY_FOLDER
+        )
+        recovery_folder.mkdir(parents=True)
+        journal = recovery_folder / "transfer.json"
+        journal.write_text(json.dumps({
+            "application": {"log_path": str(recovery_log)},
+        }), encoding="utf-8")
+        invalid = logs / "moves_invalid.jsonl"
+        invalid.write_text("{broken\n", encoding="utf-8")
+        unrelated = logs / "transfer.json"
+        unrelated.write_text('{"pending": true}', encoding="utf-8")
+
+        result = sorter_engine.clear_resolved_move_history()
+
+        self.assertEqual(2, result["deleted"])
+        self.assertEqual(1, result["kept_for_recovery"])
+        self.assertEqual(1, len(result["errors"]))
+        self.assertFalse(completed.exists())
+        self.assertFalse(undone.exists())
+        self.assertTrue(pending.exists())
+        self.assertTrue(recovery_log.exists())
+        self.assertTrue(invalid.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue(journal.exists())
+
+    def test_delete_move_history_removes_undo_logs_but_keeps_recovery_logs(self):
+        logs = Path(sorter_engine._move_log_dir())
+        logs.mkdir()
+        source = self.root / "source.wav"
+        destination = self.root / "destination.wav"
+        source.write_bytes(b"source")
+        destination.write_bytes(b"destination")
+        ordinary = logs / "moves_old_undo.jsonl"
+        ordinary.write_text(json.dumps({
+            "undo_complete": False,
+            "source": str(source),
+            "destination": str(destination),
+        }) + "\n", encoding="utf-8")
+        recovery = logs / "moves_recovery.jsonl"
+        recovery.write_text(json.dumps({
+            "undo_complete": False,
+            "source": str(source),
+            "destination": str(destination),
+        }) + "\n", encoding="utf-8")
+        undone_recovery = logs / "moves_recovery_undone.jsonl.undone"
+        undone_recovery.write_text(json.dumps({
+            "undo_complete": False,
+            "source": str(source),
+            "destination": str(destination),
+        }) + "\n", encoding="utf-8")
+        recovery_folder = (
+            self.root / "Ableton Folder Info" / ableton_tags._RECOVERY_FOLDER
+        )
+        recovery_folder.mkdir(parents=True)
+        journal = recovery_folder / "transfer.json"
+        journal.write_text(json.dumps({
+            "application": {"log_path": str(recovery)},
+        }), encoding="utf-8")
+        undone_journal = recovery_folder / "transfer_undone.json"
+        undone_journal.write_text(json.dumps({
+            "application": {
+                "log_path": str(undone_recovery).removesuffix(".undone"),
+            },
+        }), encoding="utf-8")
+
+        result = sorter_engine.delete_move_history()
+
+        self.assertEqual(1, result["deleted"])
+        self.assertEqual(2, result["kept_for_recovery"])
+        self.assertEqual([], result["errors"])
+        self.assertFalse(ordinary.exists())
+        self.assertTrue(recovery.exists())
+        self.assertTrue(undone_recovery.exists())
+        self.assertTrue(journal.exists())
+        self.assertTrue(undone_journal.exists())
+        self.assertTrue(source.exists())
+        self.assertTrue(destination.exists())
+
+    def _duplicate_log(self, name, *, undone=False, copy_bytes=b"copy"):
+        logs = Path(sorter_engine._move_log_dir())
+        logs.mkdir(exist_ok=True)
+        copy_path = logs / f"duplicate-{name}.audio"
+        copy_path.write_bytes(copy_bytes)
+        log = logs / name
+        log.write_text(json.dumps({
+            "operation": "duplicate", "undo_complete": undone,
+            "source": str(self.root / f"{name}-source.wav"),
+            "destination": str(self.root / f"{name}-destination.wav"),
+            "recovery": str(copy_path),
+        }) + "\n", encoding="utf-8")
+        return log, copy_path
+
+    def test_delete_move_history_also_removes_saved_duplicate_copies(self):
+        log, copy_path = self._duplicate_log("moves_20260101_000000_a.jsonl")
+
+        result = sorter_engine.delete_move_history()
+
+        self.assertEqual(1, result["deleted"])
+        self.assertFalse(log.exists())
+        self.assertFalse(copy_path.exists())
+
+    def test_tidy_releases_undone_and_expired_copies_but_keeps_recent_undo(self):
+        now = datetime.datetime(2026, 3, 1).timestamp()
+        recent, recent_copy = self._duplicate_log("moves_20260225_120000_r.jsonl")
+        expired, expired_copy = self._duplicate_log("moves_20260101_120000_e.jsonl", copy_bytes=b"12345")
+        undone, undone_copy = self._duplicate_log("moves_20260228_120000_u.jsonl", undone=True)
+        old_history, old_copy = self._duplicate_log(
+            "moves_20260101_120000_o.jsonl.undone", undone=True,
+        )
+        orphan = Path(sorter_engine._move_log_dir()) / "duplicate-orphan.audio"
+        orphan.write_bytes(b"lost")
+
+        with mock.patch.object(sorter_engine, "_ORPHAN_COPY_GRACE_SECONDS", -10 ** 10):
+            result = sorter_engine.tidy_move_history(now=now)
+
+        self.assertEqual([], result["errors"])
+        self.assertTrue(recent_copy.exists())
+        self.assertEqual(1, sorter_engine.describe_move_log(str(recent))[0])
+        self.assertFalse(expired_copy.exists())
+        self.assertEqual(0, sorter_engine.describe_move_log(str(expired))[0])
+        self.assertFalse(undone_copy.exists())
+        self.assertTrue(undone.exists())
+        self.assertFalse(old_history.exists())
+        self.assertFalse(old_copy.exists())
+        self.assertFalse(orphan.exists())
+        self.assertEqual(1, result["history_removed"])
+        self.assertEqual({"copies": 1, "bytes": 4}, sorter_engine.duplicate_copy_usage())
+
+        undo = sorter_engine.undo_move_log(str(expired))
+        self.assertEqual(0, undo["restored"])
+        self.assertIn("saved copy was removed to free up space", undo["errors"][0])
+
+    def test_undo_still_uses_a_released_copy_that_could_not_be_deleted(self):
+        log, copy_path = self._duplicate_log("moves_20260101_000000_k.jsonl")
+        record = json.loads(log.read_text(encoding="utf-8"))
+        record["recovery_released"] = True
+        log.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+        result = sorter_engine.undo_move_log(str(log))
+
+        self.assertTrue(copy_path.exists() or result["restored"])
+        self.assertFalse(any("free up space" in error for error in result["errors"]))
+
+    def test_release_duplicate_copies_stops_between_history_items(self):
+        _log, copy_path = self._duplicate_log("moves_20260101_000000_s.jsonl")
+        stop = threading.Event()
+        stop.set()
+
+        result = sorter_engine.release_duplicate_copies(stop=stop)
+
+        self.assertTrue(result["stopped"])
+        self.assertTrue(copy_path.exists())
         for key in ("DRUM_KEYWORDS", "SYNTH_EXTS", "NATIVE_EXTS"):
             for folder in ("../outside", r"..\outside", "/absolute", r"C:\outside",
                            r"C:outside", r"\\server\share", "safe/../outside",
@@ -242,7 +462,8 @@ class SafetyStabilizationTests(unittest.TestCase):
         self.assertEqual([], sorter.operation_errors)
         blocked.write_bytes(b"obstruction")
         first = sorter_engine.undo_move_log(sorter.move_log_path)
-        self.assertEqual([], first["errors"])
+        self.assertEqual(1, len(first["errors"]))
+        self.assertIn("Original path is occupied", first["errors"][0])
         self.assertEqual((1, 1), (first["restored"], first["skipped"]))
         checkpoint = [json.loads(line) for line in Path(sorter.move_log_path).read_text().splitlines()]
         self.assertEqual(1, sum(bool(record.get("undo_complete")) for record in checkpoint))
@@ -319,7 +540,15 @@ class SafetyStabilizationTests(unittest.TestCase):
             with self.subTest(cancelled=cancelled), mock.patch(
                 "tab_organize.show_notice"
             ) as notice, mock.patch("tab_organize.themed_dialog") as start:
-                OrganizeTab.show_preview_results(panel, {"Errors/Skipped Files": int(not cancelled)}, False)
+                result = JobResult(
+                    "Organization",
+                    JobOutcome.CANCELLED if cancelled else JobOutcome.FAILED,
+                    processed=1,
+                    total=1,
+                    error_count=int(not cancelled),
+                    preview=True,
+                )
+                OrganizeTab.show_preview_results(panel, result)
             self.assertNotEqual("No planned moves", notice.call_args.kwargs["heading"])
             self.assertIn("incomplete", notice.call_args.args[2].lower())
             start.assert_not_called()
@@ -333,10 +562,16 @@ class SafetyStabilizationTests(unittest.TestCase):
             "source": "source.wav", "destination": "dest.wav",
             "operation": "move", "error": "access denied",
         }]
-        with mock.patch("tab_organize.tab_matrix.rescan_suggestions"), mock.patch(
+        with mock.patch(
             "tab_organize.messagebox.showwarning"
         ) as warning, mock.patch("tab_organize.messagebox.showinfo") as success:
-            OrganizeTab.handle_execution_complete(panel, {"Errors/Skipped Files": 1}, False)
+            OrganizeTab.handle_execution_complete(
+                panel,
+                JobResult(
+                    "Organization", JobOutcome.FAILED, processed=1, total=1,
+                    error_count=1, counts={"Errors/Skipped Files": 1},
+                ),
+            )
         warning.assert_called_once()
         success.assert_not_called()
         self.assertIn("review", warning.call_args.args[1].lower())
@@ -347,12 +582,16 @@ class SafetyStabilizationTests(unittest.TestCase):
             panel = mock.MagicMock()
             panel.active_sorter.cancel_event.is_set.return_value = cancelled
             panel.active_sorter.operation_errors = []
-            with self.subTest(cancelled=cancelled), mock.patch(
-                "tab_organize.tab_matrix.rescan_suggestions"
-            ), mock.patch("tab_organize.messagebox.showwarning") as warning, mock.patch(
+            with self.subTest(cancelled=cancelled), mock.patch("tab_organize.messagebox.showwarning") as warning, mock.patch(
                 "tab_organize.messagebox.showinfo"
             ) as success:
-                OrganizeTab.handle_execution_complete(panel, {}, False)
+                OrganizeTab.handle_execution_complete(
+                    panel,
+                    JobResult(
+                        "Organization",
+                        JobOutcome.CANCELLED if cancelled else JobOutcome.COMPLETED,
+                    ),
+                )
             self.assertEqual(int(cancelled), warning.call_count)
             self.assertEqual(int(not cancelled), success.call_count)
             self.assertEqual(0 if cancelled else 100, panel.progress_bar.__setitem__.call_args.args[1])

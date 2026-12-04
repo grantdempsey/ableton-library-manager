@@ -3,6 +3,7 @@ import tkinter as tk
 from tkinter import ttk
 from tab_matrix import messagebox
 import os
+import stat
 import tempfile
 import webbrowser
 import gui_theme
@@ -71,9 +72,9 @@ class ExperimentalTab(ttk.Frame):
         ).pack(anchor="w", padx=15, pady=(14, 0))
         tk.Label(
             self,
-            text="Experimental Options.txt settings documented by Ableton; availability can change between "
-                 "Live versions. Restart Live after saving. Close Live before editing. Unlisted or legacy "
-                 "lines are preserved, not verified or migrated. Leave settings unchanged if unsure.",
+            text="Extra Live settings that Ableton documents for its Options.txt file. They can change "
+                 "between Live versions. Close Live before editing and restart it after saving. "
+                 "Other lines already in the file are left as they are. If unsure, leave these unchanged.",
             font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_muted"],
             justify="left", anchor="w", wraplength=900
         ).pack(fill="x", padx=15, pady=(12, 8))
@@ -89,7 +90,7 @@ class ExperimentalTab(ttk.Frame):
         self.ent_path = tk.Entry(
             f_path_row, font=("Consolas", 9), 
             bg=t["bg_field"], fg=t["accent_gold"], 
-            bd=1, relief="solid", insertbackground=t["fg_light"]
+            bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["tag_enabled"], relief="flat", insertbackground=t["fg_light"]
         )
         self.ent_path.insert(0, getattr(gui_theme, 'OPTIONS_PATH', 'Options.txt Location Unmapped'))
         self.ent_path.config(state="readonly", readonlybackground=t["bg_field"])
@@ -99,11 +100,17 @@ class ExperimentalTab(ttk.Frame):
 
         # NEW ACTION ROW POSITION: Buttons clustered tightly on the right-hand margin boundary
         btn_open = tk.Button(
-            f_path_row, text="📂 Open settings folder", font=("Segoe UI", 9, "bold"),
-            bg=t["bg_panel"], fg=t["fg_light"], activebackground=t["hover_dark"], activeforeground=t["accent_neon"],
-            bd=1, relief="solid", padx=12, command=self.open_preferences_directory
+            f_path_row, text="Open settings folder", font=("Segoe UI", 9),
+            bg=t["bg_panel"], fg=t["fg_light"], activebackground=t["hover_dark"], activeforeground=t["fg_light"],
+            bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["border"], relief="flat", padx=12, command=self.open_preferences_directory
         )
         btn_open.pack(side="right", padx=(6, 0), ipady=1) # 🌟 FIXED: Shifted ipady to the geometry pack layer
+
+        self.status_lbl = tk.Label(
+            self, text="", bg=t["bg_dark"], fg=t["fg_muted"],
+            anchor="w", justify="left", wraplength=900,
+        )
+        self.status_lbl.pack(fill="x", padx=15, pady=(0, 4))
 
         settings_actions = tk.Frame(self, bg=t["bg_dark"])
         btn_save = tk.Button(
@@ -168,7 +175,7 @@ class ExperimentalTab(ttk.Frame):
         f_thresholds_row.pack(fill="x", padx=15, pady=5)
 
         tk.Label(f_thresholds_row, text="Plug-in auto-populate limit (1-128; blank = Live default):", font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"]).pack(side="left")
-        self.ent_vst_limit = tk.Entry(f_thresholds_row, width=6, font=("Segoe UI", 9), bg=t["bg_field"], fg=t["fg_light"], bd=1, relief="solid", textvariable=self.vst_limit_var, justify="center", insertbackground=t["fg_light"])
+        self.ent_vst_limit = tk.Entry(f_thresholds_row, width=6, font=("Segoe UI", 9), bg=t["bg_field"], fg=t["fg_light"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["tag_enabled"], relief="flat", textvariable=self.vst_limit_var, justify="center", insertbackground=t["fg_light"])
         self.ent_vst_limit.pack(side="left", padx=6)
         self.ent_vst_limit.bind("<Enter>", lambda e: self.update_tooltip_text(
             "Adds -_PluginAutoPopulateThreshold. Ableton documents 1-128 (default 64); "
@@ -176,7 +183,7 @@ class ExperimentalTab(ttk.Frame):
         ))
 
         # --- LIVE HELP/TOOLTIP DISPLAY BAR PANEL ---
-        f_tip_box = tk.Frame(self, bg=t["bg_field"], bd=1, relief="solid")
+        f_tip_box = tk.Frame(self, bg=t["bg_field"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["border"], relief="flat")
         f_tip_box.pack(fill="x", padx=15, pady=20, ipady=12)
         
         self.lbl_tooltip = tk.Label(
@@ -187,14 +194,12 @@ class ExperimentalTab(ttk.Frame):
         )
         self.lbl_tooltip.pack(fill="x", padx=12, pady=5)
 
-        self.focus_set()
+        settings_actions.tkraise()
 
     def handle_tab_visibility_sequence(self):
         """Cleans selections and schedules the background validation scanner loop seamlessly on view."""
         self.ent_path.selection_clear() 
         self.ent_path.xview_moveto(0)
-        self.focus_set()
-        
         self.automated_background_verify_sweep()
 
 # tab_experimental.py - Piece 3: Automated Verification Logic & Preferences File IO
@@ -260,6 +265,10 @@ class ExperimentalTab(ttk.Frame):
     @staticmethod
     def _read_bytes_or_missing(path):
         try:
+            info = os.lstat(path)
+            if (not stat.S_ISREG(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise OSError("Options.txt must be a regular file, not a link or other special entry.")
             with open(path, "rb") as source:
                 return source.read()
         except FileNotFoundError:
@@ -274,7 +283,7 @@ class ExperimentalTab(ttk.Frame):
         cb = tk.Checkbutton(
             f_row, text=label_text, variable=self.options_state[option_key],
             font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"],
-            activebackground=t["bg_dark"], activeforeground=t["accent_neon"],
+            activebackground=t["bg_dark"], activeforeground=t["fg_light"],
             selectcolor=t["bg_field"], highlightbackground=t["bg_dark"], bd=0,
             wraplength=360, justify="left", anchor="w"
         )
@@ -299,8 +308,10 @@ class ExperimentalTab(ttk.Frame):
         target_dir = os.path.dirname(gui_theme.OPTIONS_PATH)
         if os.path.exists(target_dir):
             gui_theme.reveal_folder_in_explorer(target_dir)
-            if self.status_lbl:
-                self.status_lbl.config(text=" Application Status: Preferences folder opened cleanly.", fg=gui_theme.THEME["accent_gold"])
+            self._set_status(
+                "Preferences folder opened.",
+                gui_theme.THEME["accent_gold"],
+            )
         else:
             messagebox.showwarning("Directory Error", f"Target workspace path structure not yet generated:\n\n{target_dir}")
 

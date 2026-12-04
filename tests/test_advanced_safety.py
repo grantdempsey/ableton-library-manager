@@ -48,6 +48,14 @@ class AdvancedSafetyTests(unittest.TestCase):
             self.panel.write_live_options_file()
         return error, success
 
+    def test_status_omits_redundant_application_prefix(self):
+        self.panel._set_status("Options.txt is missing.", gui_theme.THEME["accent_gold"])
+
+        self.panel.status_lbl.config.assert_called_once_with(
+            text="Options.txt is missing.",
+            fg=gui_theme.THEME["accent_gold"],
+        )
+
     def test_read_failure_blocks_save_and_preserves_original(self):
         original = b"-EnableArmOnSelection\n-UnknownExperimentalOption\n"
         self.write_fixture(original)
@@ -115,6 +123,26 @@ class AdvancedSafetyTests(unittest.TestCase):
         with open(self.options_path, "rb") as source:
             self.assertEqual(source.read(), changed)
         self.assertIn("changed since it was loaded", error.call_args.args[1])
+
+    def test_linked_options_file_is_not_replaced(self):
+        original = b"-Unknown=before\n"
+        self.write_fixture(original)
+        actual_lstat = os.lstat
+
+        def reparse_point(path):
+            info = actual_lstat(path)
+            if os.fspath(path) == self.options_path:
+                return mock.Mock(st_mode=info.st_mode, st_file_attributes=0x400)
+            return info
+
+        with mock.patch("tab_experimental.os.lstat", side_effect=reparse_point), \
+                mock.patch("tab_experimental.messagebox.showwarning"):
+            self.panel.read_live_options_file()
+            error, success = self.save_with_dialogs()
+        error.assert_called_once()
+        success.assert_not_called()
+        with open(self.options_path, "rb") as source:
+            self.assertEqual(original, source.read())
 
     def test_change_during_save_is_detected_before_atomic_replace(self):
             original = b"-Unknown=before\n"

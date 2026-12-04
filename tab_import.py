@@ -1,17 +1,19 @@
 # tab_import.py - Core Library Sorting Execution Panel Component
 import tkinter as tk
 from tkinter import ttk, filedialog
-from tab_matrix import messagebox
+from tab_matrix import messagebox, themed_dialog
 import tab_matrix
 import os
-import platform
 import json
 import hashlib
 import queue
+import threading
 import gui_theme
 import tag_evidence
+import tag_review_dialog
 import serum_presets
 import sorter_engine
+from job_progress import JobOutcome, JobProgress, JobResult, format_job_summary, format_progress
 from sorter_engine import ParallelLibrarySorter, SerumResourceImporter
 
 class ImportTab(ttk.Frame):
@@ -20,22 +22,21 @@ class ImportTab(ttk.Frame):
         super().__init__(parent)
         self.status_lbl = status_label_ref
         self.active_sorter = None
+        self._import_pending = False
         self._undo_pending = False
         self._undo_results = queue.Queue()
+        self._undo_messages = queue.Queue()
         
         # Track targeted folder directory selection string states
         self.src_dir_var = tk.StringVar(value="")
         self.dest_dir_var = tk.StringVar(value="")
         self.copy_mode_var = tk.BooleanVar(value=True)
-        self.import_scope_var = tk.StringVar(value="supported")
-        self.audio_only_var = tk.BooleanVar(value=False)
-        self.supported_only_var = tk.BooleanVar(value=True)
         self.reviewed_plan = None
         self._reviewed_settings = None
         
         self.setup_ui_layout()
-        for variable in (self.src_dir_var, self.dest_dir_var, self.copy_mode_var,
-                         self.import_scope_var):
+        self.src_dir_var.trace_add("write", self._invalidate_review)
+        for variable in (self.dest_dir_var, self.copy_mode_var):
             variable.trace_add("write", self._invalidate_review)
         
         # Schedule auto-detection slightly after initialization to prevent string discarding
@@ -46,38 +47,50 @@ class ImportTab(ttk.Frame):
         """Constructs a responsive control panel for path entry and log rendering grids."""
         t = gui_theme.THEME
 
+        heading = tk.Frame(self, bg=t["bg_dark"])
+        heading.pack(fill="x", padx=15, pady=(6, 0))
         ttk.Label(
-            self, text="Import sounds", font=("Segoe UI", 12, "bold")
-        ).pack(anchor="w", padx=15, pady=(14, 0))
+            heading, text="Import sounds", font=("Segoe UI", 12, "bold")
+        ).pack(side="left")
+        self.help_button = tk.Button(
+            heading, text="Import help…", command=self.show_import_help,
+            bg=t["btn_secondary"], fg=t["fg_light"], bd=0, padx=8,
+            takefocus=True,
+            activebackground=t["btn_secondary_hover"], activeforeground=t["fg_light"],
+        )
+        self.help_button.pack(side="right")
         tk.Label(
             self,
-            text="Choose a source and destination, preview the plan, then apply it.",
+            text="Choose an extracted folder. The app checks each sound's type and category, "
+                 "reusing earlier audio-check results when available. "
+                 "Uncertain categories go to Samples / Needs review with source subfolders preserved. "
+                 "Audio that cannot be checked stays at its source. Preview is optional.",
             font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_muted"],
             justify="left", anchor="w", wraplength=900
-        ).pack(fill="x", padx=15, pady=(12, 0))
+        ).pack(fill="x", padx=15, pady=(4, 0))
 
         # 1. PATH CONFIGURATION CARD LAYER
-        paths_frame = ttk.LabelFrame(self, text=" 1. Choose folders ")
-        paths_frame.pack(fill="x", padx=15, pady=10, ipady=5)
+        paths_frame = ttk.LabelFrame(self, text=" Choose source folder ")
+        paths_frame.pack(fill="x", padx=15, pady=6)
 
         # Source Path Layout Matrix
         f_src_row = tk.Frame(paths_frame, bg=t["bg_dark"])
-        f_src_row.pack(fill="x", padx=15, pady=6)
+        f_src_row.pack(fill="x", padx=15, pady=4)
         
         tk.Label(f_src_row, text="Source folder:", font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"], width=17, anchor="w").pack(side="left")
-        self.src_entry = tk.Entry(f_src_row, font=("Consolas", 9), bg=t["bg_field"], fg=t["fg_light"], bd=1, relief="solid", textvariable=self.src_dir_var, insertbackground=t["fg_light"])
+        self.src_entry = tk.Entry(f_src_row, font=("Consolas", 9), bg=t["bg_field"], fg=t["fg_light"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["tag_enabled"], relief="flat", textvariable=self.src_dir_var, insertbackground=t["fg_light"])
         self.src_entry.pack(side="left", fill="x", expand=True, ipady=3)
         
-        btn_browse_src = tk.Button(
-            f_src_row, text="Choose folder...", font=("Segoe UI", 9),
-            bg=t["bg_panel"], fg=t["fg_light"], activebackground=t["hover_dark"], activeforeground=t["accent_neon"],
-            bd=1, relief="solid", padx=15, command=self.browse_src_directory
+        self.source_button = tk.Button(
+            f_src_row, text="Choose folder…", font=("Segoe UI", 9),
+            bg=t["bg_panel"], fg=t["fg_light"], activebackground=t["hover_dark"], activeforeground=t["fg_light"],
+            bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["border"], relief="flat", padx=15, command=self.browse_src_directory
         )
-        btn_browse_src.pack(side="right", padx=(8, 0))
+        self.source_button.pack(side="right", padx=(8, 0))
 
         # Target Library Path Layout Matrix
         f_dest_row = tk.Frame(paths_frame, bg=t["bg_dark"])
-        f_dest_row.pack(fill="x", padx=15, pady=6)
+        f_dest_row.pack(fill="x", padx=15, pady=4)
 
         tk.Label(f_dest_row, text="Destination:", font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"], width=17, anchor="w").pack(side="left")
         
@@ -85,13 +98,13 @@ class ImportTab(ttk.Frame):
             f_dest_row, font=("Consolas", 9), 
             bg=t["bg_field"], fg=t["accent_gold"], 
             readonlybackground=t["bg_field"],
-            bd=1, relief="solid", textvariable=self.dest_dir_var, insertbackground=t["fg_light"]
+            bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["tag_enabled"], relief="flat", textvariable=self.dest_dir_var, insertbackground=t["fg_light"]
         )
         self.dest_entry.pack(side="left", fill="x", expand=True, ipady=3)
         tk.Button(
             f_dest_row, text="Choose…", font=("Segoe UI", 9),
             bg=t["bg_panel"], fg=t["fg_light"], activebackground=t["hover_dark"],
-            activeforeground=t["accent_neon"], bd=1, relief="solid", padx=12,
+            activeforeground=t["fg_light"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["border"], relief="flat", padx=12,
             command=self.browse_dest_directory,
         ).pack(side="right", padx=(8, 0))
 
@@ -100,69 +113,56 @@ class ImportTab(ttk.Frame):
         actions_frame.pack(fill="x", padx=15, pady=5)
         action_choices = tk.Frame(actions_frame, bg=t["bg_dark"])
         action_choices.pack(fill="x", padx=5)
-        for column in range(3):
+        for column in range(2):
             action_choices.columnconfigure(column, weight=1)
-        self.audio_type_group = ttk.LabelFrame(action_choices, text=" 2. Audio type ")
-        self.operation_group = ttk.LabelFrame(action_choices, text=" 3. Operation ")
-        self.review_group = ttk.LabelFrame(action_choices, text=" 4. Review and import ")
+        self.operation_group = ttk.LabelFrame(action_choices, text=" Copy or move ")
+        self.review_group = ttk.LabelFrame(action_choices, text=" Import ")
         for column, group in enumerate((
-            self.audio_type_group, self.operation_group, self.review_group,
+            self.operation_group, self.review_group,
         )):
             group.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 8, 0))
 
         self.copy_radio = tk.Radiobutton(
             self.operation_group, text="Copy (keep originals)", variable=self.copy_mode_var, value=True,
-            font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"], activebackground=t["bg_dark"], activeforeground=t["accent_neon"],
+            font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"], activebackground=t["bg_dark"], activeforeground=t["fg_light"],
             selectcolor=t["bg_field"], highlightbackground=t["bg_dark"], bd=0
         )
         self.move_radio = tk.Radiobutton(
             self.operation_group, text="Move (remove originals)", variable=self.copy_mode_var, value=False,
-            font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"], activebackground=t["bg_dark"], activeforeground=t["accent_neon"],
+            font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"], activebackground=t["bg_dark"], activeforeground=t["fg_light"],
             selectcolor=t["bg_field"], highlightbackground=t["bg_dark"], bd=0
         )
 
         self.copy_radio.grid(row=0, column=0, sticky="w", padx=8, pady=(6, 0))
         self.move_radio.grid(row=1, column=0, sticky="w", padx=8, pady=(4, 8))
 
-        self.audio_only_check = tk.Radiobutton(
-            self.audio_type_group, text="Audio only", variable=self.import_scope_var, value="audio",
-            font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"],
-            activebackground=t["bg_dark"], activeforeground=t["accent_neon"],
-            selectcolor=t["bg_field"], highlightbackground=t["bg_dark"], bd=0,
-        )
-        self.supported_only_check = tk.Radiobutton(
-            self.audio_type_group, text="Audio + supported presets", variable=self.import_scope_var,
-            value="supported", font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_light"],
-            activebackground=t["bg_dark"], activeforeground=t["accent_neon"],
-            selectcolor=t["bg_field"], highlightbackground=t["bg_dark"], bd=0,
-        )
-        self.audio_only_check.grid(row=0, column=0, sticky="w", padx=8, pady=(6, 0))
-        self.supported_only_check.grid(row=1, column=0, sticky="w", padx=8, pady=(4, 8))
-        self.preview_btn = tk.Button(
-            self.review_group, text="Preview plan", font=("Segoe UI", 9, "bold"),
+        self.apply_btn = tk.Button(
+            self.review_group, text="Import now", font=("Segoe UI", 9, "bold"),
             bg=t["btn_primary"], fg=t["btn_primary_fg"],
             activebackground=t["btn_primary_hover"], activeforeground=t["btn_primary_fg"],
+            disabledforeground=t["fg_muted"], bd=0, padx=10, pady=4, command=self.import_when_ready,
+        )
+        self.apply_btn.grid(row=0, column=0, sticky="ew", padx=(8, 4), pady=(6, 4))
+        self.preview_btn = tk.Button(
+            self.review_group, text="Preview changes (optional)", font=("Segoe UI", 9),
+            bg=t["btn_secondary"], fg=t["fg_light"],
+            activebackground=t["btn_secondary_hover"], activeforeground=t["fg_light"],
             disabledforeground=t["fg_muted"], bd=0, padx=10, pady=4, command=self.preview_import,
         )
-        self.preview_btn.grid(row=0, column=0, sticky="ew", padx=(8, 4), pady=(6, 4))
-        self.apply_btn = tk.Button(
-            self.review_group, text="Apply plan", font=("Segoe UI", 9, "bold"),
-            bg=t["btn_secondary"], fg=t["btn_primary_fg"],
-            activebackground=t["btn_primary_hover"], activeforeground=t["btn_primary_fg"],
-            disabledforeground=t["fg_muted"], bd=0, padx=10, pady=4, state="disabled", command=self.apply_approved_plan,
-        )
-        self.apply_btn.grid(row=0, column=1, sticky="ew", padx=(4, 8), pady=(6, 4))
+        self.preview_btn.grid(row=0, column=1, sticky="ew", padx=(4, 8), pady=(6, 4))
         self.export_btn = tk.Button(
-            self.review_group, text="Export plan…", state="disabled",
+            self.review_group, text="Save plan…", state="disabled",
             command=self.export_reviewed_plan, bg=t["btn_secondary"], fg=t["fg_light"],
         )
-        self.export_btn.grid(row=1, column=0, sticky="ew", padx=(8, 4), pady=(0, 8))
+        self.export_btn.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
         self.cancel_btn = tk.Button(
             self.review_group, text="Cancel import", state="disabled",
             command=self.cancel_import, bg=t["btn_secondary"], fg=t["fg_light"],
             activebackground=t["btn_secondary_hover"], disabledforeground=t["fg_muted"],
         )
-        self.cancel_btn.grid(row=1, column=1, sticky="ew", padx=(4, 8), pady=(0, 8))
+        self.cancel_btn.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8))
+        self.export_btn.grid_remove()
+        self.cancel_btn.grid_remove()
         self.review_group.columnconfigure((0, 1), weight=1)
         self.import_status_var = tk.StringVar(value="Choose a source folder to begin.")
         tk.Label(
@@ -171,23 +171,24 @@ class ImportTab(ttk.Frame):
         ).pack(fill="x", padx=5, pady=(6, 0))
         tk.Label(
             actions_frame,
-            text="Supported presets use configured formats; unknown files and MIDI are excluded. Move history is in History / Recovery.",
+            text="Supported audio, MIDI, and preset files are imported. ZIPs and other files are skipped. "
+                 "Completed moves can be undone in History / Recovery.",
             bg=t["bg_dark"], fg=t["fg_muted"], wraplength=900, justify="left",
         ).pack(anchor="w", padx=5, pady=(6, 0))
 
         # 3. LIVE CONSOLE LEDGER VIEW
         console_frame = ttk.LabelFrame(self, text=" Activity ")
-        console_frame.pack(fill="both", expand=True, padx=15, pady=(10, 15))
+        console_frame.pack(fill="both", expand=True, padx=15, pady=(5, 8))
 
-        f_txt_wrapper = tk.Frame(console_frame, bg=t["bg_field"], bd=1, relief="solid")
-        f_txt_wrapper.pack(fill="both", expand=True, padx=10, pady=10)
+        f_txt_wrapper = tk.Frame(console_frame, bg=t["bg_field"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["border"], relief="flat")
+        f_txt_wrapper.pack(fill="both", expand=True, padx=8, pady=6)
 
         scrollbar = ttk.Scrollbar(f_txt_wrapper, orient="vertical")
         scrollbar.pack(side="right", fill="y")
 
         self.console_log = tk.Text(
             f_txt_wrapper, 
-            wrap="none", 
+            wrap="word",
             state="disabled",
             font=("Consolas", 9),
             background=t["bg_field"],
@@ -197,13 +198,17 @@ class ImportTab(ttk.Frame):
             bd=0,
             highlightthickness=0
         )
-        self.console_log.pack(side="left", fill="both", expand=True, padx=5, pady=5)
+        self.console_log.pack(side="left", fill="both", expand=True, padx=5, pady=3)
         scrollbar.config(command=self.console_log.yview)
-        
-        self.focus_set()
+
+    def show_import_help(self):
+        import tab_cover
+        tab_cover.open_guide(self, "Add sounds")
 
     def browse_src_directory(self):
-        directory = filedialog.askdirectory(title="Select sounds or a complete Serum 2 Presets folder")
+        directory = filedialog.askdirectory(
+            parent=self, title="Select sounds or a complete Serum 2 Presets folder",
+        )
         if directory:
             self.src_dir_var.set(os.path.normpath(directory))
 
@@ -219,23 +224,22 @@ class ImportTab(ttk.Frame):
         self.reviewed_plan = None
         self._reviewed_settings = None
         if hasattr(self, "apply_btn"):
-            self.apply_btn.config(state="disabled", bg=gui_theme.THEME["btn_secondary"])
-            self.preview_btn.config(bg=gui_theme.THEME["btn_primary"])
             self.export_btn.config(state="disabled")
-            self.import_status_var.set("Settings changed. Preview the plan again before applying.")
-
-    def _selected_scope(self):
-        audio_only = self.import_scope_var.get() == "audio"
-        self.audio_only_var.set(audio_only)
-        self.supported_only_var.set(not audio_only)
-        return audio_only, not audio_only
-
+            self.export_btn.grid_remove()
+            if (getattr(self, "_undo_pending", False) is True
+                    or getattr(self, "_import_pending", False) is True):
+                return
+            self.apply_btn.config(state="normal", bg=gui_theme.THEME["btn_primary"])
+            self.preview_btn.config(bg=gui_theme.THEME["btn_secondary"])
+            self.import_status_var.set(
+                "Ready to import. Preview is optional."
+                if self.src_dir_var.get().strip() else "Choose an extracted source folder to begin."
+            )
     def _settings_snapshot(self):
-        audio_only, supported_only = self._selected_scope()
         return (
             os.path.normcase(os.path.abspath(self.src_dir_var.get().strip())),
             os.path.normcase(os.path.abspath(self.dest_dir_var.get().strip())),
-            bool(self.copy_mode_var.get()), audio_only, supported_only,
+            bool(self.copy_mode_var.get()),
         )
 
     def prepopulate_and_lock_user_library(self):
@@ -251,29 +255,48 @@ class ImportTab(ttk.Frame):
 
     def write_console_message(self, text_line):
         """Thread-safe UI callback interface mapping lines onto console ledger blocks."""
+        is_progress = isinstance(text_line, JobProgress)
+        display_text = (
+            format_progress(text_line)
+            if is_progress else str(text_line)
+        )
         self.console_log.config(state="normal")
-        self.console_log.insert(tk.END, f"[*] {text_line}\n")
+        self.console_log.insert(tk.END, f"[*] {display_text}\n")
         self.console_log.see(tk.END)
         self.console_log.config(state="disabled")
+        if is_progress:
+            self.import_status_var.set(display_text)
         
         if self.status_lbl:
-            self.status_lbl.config(text=f" Ingestion Flow: {text_line}", fg=gui_theme.THEME["accent_gold"])
+            status_text = (
+                display_text
+                if is_progress or display_text.startswith("Import")
+                else f"Import: {display_text}"
+            )
+            self.status_lbl.config(
+                text=f" {status_text}",
+                fg=gui_theme.THEME["accent_gold"],
+            )
 
     def _start_import(self, *, preview, approved_plan=None):
         if getattr(self.winfo_toplevel(), "_closing", False) is True:
             return
         if getattr(self, "_undo_pending", False) is True:
             return
-        if self.active_sorter is not None and self.active_sorter.is_running() is True:
+        if (getattr(self, "_import_pending", False) is True
+                or (self.active_sorter is not None and self.active_sorter.is_running() is True)):
             gui_theme.library_job_available(self, "another import")
             return
         src_path = self.src_dir_var.get().strip()
         dest_path = self.dest_dir_var.get().strip()
         copy_mode_flag = bool(self.copy_mode_var.get())
-        audio_only_flag, supported_only_flag = self._selected_scope()
 
-        if not src_path or not os.path.exists(src_path):
-            messagebox.showwarning("Missing source folder", "Choose a valid source folder first.", parent=self)
+        if not src_path or not os.path.isdir(src_path):
+            messagebox.showwarning(
+                "Missing source",
+                "Choose an existing folder. Extract ZIP files before importing.",
+                parent=self,
+            )
             return
 
         if not dest_path:
@@ -282,17 +305,12 @@ class ImportTab(ttk.Frame):
         if not gui_theme.library_job_available(self, "Import preview" if preview else "Import"):
             return
         resource_import = serum_presets.is_resource_root(src_path)
-        if audio_only_flag and resource_import:
-            messagebox.showwarning(
-                "Complete Serum resources require their own workflow",
-                "Choose Audio + supported presets to copy the complete Serum resource folder intact.",
-            )
-            return
         if resource_import and not copy_mode_flag:
             messagebox.showwarning(
                 "Serum 2 resources are copy-only",
-                "Select Make copies to import the complete Serum 2 folder. "
+                "Select Copy (keep originals) to import the complete Serum 2 folder. "
                 "The installed Xfer resource folder must remain intact.",
+                parent=self,
             )
             return
         if not preview and not copy_mode_flag and not resource_import:
@@ -300,19 +318,22 @@ class ImportTab(ttk.Frame):
                 "Move imported files?",
                 "Files will be removed from their source after verified transfer. Presets that "
                 "reference moved samples may stop working. Completed moves can be undone from "
-                "History / Recovery.\n\nApply the reviewed plan?",
+                "History / Recovery.\n\nMove these files now?",
                 parent=self,
             ):
                 return
-        for button in (self.preview_btn, self.apply_btn, self.export_btn):
+        for button in (self.preview_btn, self.apply_btn):
             button.config(state="disabled")
+        self.export_btn.config(state="disabled")
+        self.export_btn.grid_remove()
         self.copy_radio.config(state="disabled")
         self.move_radio.config(state="disabled")
-        self.audio_only_check.config(state="disabled")
-        self.supported_only_check.config(state="disabled")
         self.cancel_btn.config(state="normal")
+        self.cancel_btn.grid(
+            row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8),
+        )
         self.import_status_var.set(
-            "Previewing plan — no files will change." if preview else "Applying the approved plan…"
+            "Previewing plan — no files will change." if preview else "Importing files…"
         )
         self._preview_settings = self._settings_snapshot() if preview else None
 
@@ -320,15 +341,8 @@ class ImportTab(ttk.Frame):
         self.console_log.delete("1.0", tk.END)
         self.console_log.config(state="disabled")
 
-        self.write_console_message("Previewing the complete import plan..." if preview else
-                                   "Applying the reviewed import plan...")
-        if audio_only_flag:
-            self.write_console_message(
-                f"AUDIO-ONLY {'COPY' if copy_mode_flag else 'MOVE'}: only supported audio extensions are planned. "
-                "Presets, MIDI, drumsets and other non-audio resources are excluded. "
-                + ("Originals are kept." if copy_mode_flag else
-                   "Transferred originals are removed; completed moves have undo history.")
-            )
+        self.write_console_message("Previewing the complete import plan…" if preview else
+                                   "Importing files using the current settings…")
         if resource_import:
             self.write_console_message(
                 "SERUM 2 RESOURCE IMPORT: copying the complete folder structure to "
@@ -341,42 +355,45 @@ class ImportTab(ttk.Frame):
         worker = SerumResourceImporter if resource_import else ParallelLibrarySorter
         options = ({"approved_plan": approved_plan} if approved_plan is not None else {})
         if not resource_import:
-            options.update(audio_only=audio_only_flag, supported_only=supported_only_flag)
+            options.update(audio_only=False, supported_only=True)
         self.active_sorter = worker(
             src_path=src_path,
             dest_path=dest_path,
             window_el=self,
             update_status_callback=self.write_console_message,
-            done_callback=self.handle_pipeline_completion,
+            result_callback=self.handle_pipeline_completion,
             copy_mode=copy_mode_flag,
             preview_only=preview,
             **options,
         )
+        self._import_pending = True
         self.active_sorter.start_parallel_sort()
 
     def preview_import(self):
         self._invalidate_review()
         self._start_import(preview=True)
 
-    def kickoff_pipeline_sorting(self):
-        """Compatibility entry point; importing always starts with a non-mutating preview."""
-        self.preview_import()
+    def import_when_ready(self):
+        """Import now, or after first fingerprinting finishes, matching Organize now."""
+        import sound_match_dialog
+        sound_match_dialog.after_fingerprinting(
+            self, "Import now", sound_match_dialog.moving_reason("Importing"),
+            self.apply_approved_plan, start_automatically=False,
+        )
 
     def apply_approved_plan(self):
-        if self.reviewed_plan is None or self._reviewed_settings != self._settings_snapshot():
+        approved_plan = None
+        if self.reviewed_plan is not None and self._reviewed_settings == self._settings_snapshot():
+            approved_plan = self.reviewed_plan
+        elif self.reviewed_plan is not None:
             self._invalidate_review()
-            messagebox.showwarning(
-                "Preview again", "The import settings changed. Preview the plan again before applying.",
-                parent=self,
-            )
-            return
-        self._start_import(preview=False, approved_plan=self.reviewed_plan)
+        self._start_import(preview=False, approved_plan=approved_plan)
 
     def export_reviewed_plan(self):
         if self.reviewed_plan is None or self.active_sorter is None:
             return
         path = filedialog.asksaveasfilename(
-            parent=self, title="Export approved import plan",
+            parent=self, title="Save import plan",
             defaultextension=".json", filetypes=[("JSON plan", "*.json")],
         )
         if not path:
@@ -384,9 +401,9 @@ class ImportTab(ttk.Frame):
         try:
             self.active_sorter.export_plan(path)
         except (OSError, ValueError, TypeError) as error:
-            messagebox.showerror("Could not export plan", str(error), parent=self)
+            messagebox.showerror("Could not save plan", str(error), parent=self)
             return
-        self.import_status_var.set(f"Reviewed plan exported to {path}")
+        self.import_status_var.set(f"Plan saved to {path}")
 
     def cancel_import(self):
         if self.active_sorter is None or not self.active_sorter.is_running():
@@ -394,7 +411,8 @@ class ImportTab(ttk.Frame):
         self.active_sorter.cancel()
         self.cancel_btn.config(state="disabled")
         self.write_console_message(
-            "Cancellation requested. Current transfers finish safely; no new files will start. "
+            "Cancellation requested. Sound checks and transfers already in progress finish safely; "
+            "no new files will start. "
             "Completed moves remain and can be undone. Completed copies are kept."
         )
 
@@ -404,7 +422,7 @@ class ImportTab(ttk.Frame):
         if not gui_theme.library_job_available(self, "Undo Move import"):
             return
         path = log_path or filedialog.askopenfilename(
-            parent=self, title="Select a Move history log to undo",
+            parent=self, title="Select a Move import to undo",
             initialdir=sorter_engine._move_log_dir(), filetypes=[("Move logs", "*.jsonl")],
         )
         if not path:
@@ -420,17 +438,25 @@ class ImportTab(ttk.Frame):
                 or record.get("action") == "copy"
                 for record in records
             ):
-                raise ValueError("Copy imports cannot be undone. Select a Move history item.")
+                raise ValueError("Copy imports cannot be undone. Select a Move import.")
             count, created = sorter_engine.describe_move_log(path)
             if not count:
                 raise ValueError("This log has no remaining moves to undo.")
             sources = sorted({record.get("source_root", os.path.dirname(record["source"])) for record in records})
+            archive_notice = (
+                "\nZIP archives are restored to their original paths; extracted files are "
+                "restored to the retained ZIP staging folder. A verified adjacent recovery "
+                "copy of each restored ZIP is retained as a safety backup."
+                if any(record.get("operation") == "zip_archive" for record in records)
+                else ""
+            )
             if not messagebox.askyesno(
                 "Undo this history item?",
-                f"Log: {path}\nRecorded: {created}\nMoves remaining: {count:,}\n"
+                f"Move import: {created}\nMoves remaining: {count:,}\n"
                 f"Original folders:\n" + "\n".join(sources[:5]) +
                 "\n\nRestore these recorded moves and duplicate merges? Nothing is overwritten. "
-                "Changed or occupied paths are skipped. Copy imports cannot be undone here.",
+                "Changed or occupied paths are skipped. Copy imports cannot be undone here."
+                f"{archive_notice}",
                 parent=self,
             ):
                 return
@@ -445,7 +471,12 @@ class ImportTab(ttk.Frame):
                 with open(path, "rb") as handle:
                     if hashlib.sha256(handle.read()).digest() != reviewed_digest:
                         raise ValueError("Move log changed during review. Select and review it again.")
-                result = sorter_engine.undo_move_log(path)
+                result = sorter_engine.undo_move_log(
+                    path,
+                    progress=lambda done, total: self._undo_messages.put(
+                        JobProgress("Import", "Moving back", done, total)
+                    ),
+                )
             except (OSError, ValueError, sorter_engine.sqlite3.Error) as error:
                 self._undo_results.put((None, error))
             else:
@@ -458,10 +489,15 @@ class ImportTab(ttk.Frame):
         if thread is None:
             self._undo_pending = False
             self.preview_btn.config(state="normal")
-            self.apply_btn.config(state="disabled")
+            self.apply_btn.config(state="normal")
             self.export_btn.config(state="disabled")
 
     def _poll_undo_results(self):
+        try:
+            while True:
+                self.write_console_message(self._undo_messages.get_nowait())
+        except queue.Empty:
+            pass
         try:
             result, error = self._undo_results.get_nowait()
         except queue.Empty:
@@ -470,47 +506,98 @@ class ImportTab(ttk.Frame):
             self._undo_pending = False
             if not getattr(self.winfo_toplevel(), "_closing", False):
                 self.preview_btn.config(state="normal")
-                self.apply_btn.config(state="disabled")
+                self.apply_btn.config(state="normal")
                 self.export_btn.config(state="disabled")
                 if error is not None:
+                    self.write_console_message(f"Undo failed: {error}")
                     messagebox.showerror("Import undo failed", str(error), parent=self)
                 else:
                     self.winfo_toplevel().event_generate("<<LibraryChanged>>", when="tail")
-                    text = f"{result['restored']:,} files restored; {result['skipped']:,} skipped."
+                    text = f"{result['restored']:,} items restored; {result['skipped']:,} could not be restored."
                     for failure in result["errors"]:
-                        self.write_console_message(f"UNDO ERROR: {failure}")
+                        self.write_console_message(f"Undo needs attention: {failure}")
                     notify = messagebox.showwarning if result["errors"] or result["skipped"] else messagebox.showinfo
-                    notify("Import undo", text + "\nUnresolved entries are retained for retry.", parent=self)
+                    notify(
+                        "Import undo",
+                        text + "\nItems that could not be restored are kept so you can retry.",
+                        parent=self,
+                    )
+                    self.write_console_message(text)
                 refresh = getattr(self.winfo_toplevel(), "_refresh_history_list", None)
                 if callable(refresh):
                     refresh()
         self.after(30, self._poll_undo_results)
 
-    def handle_pipeline_completion(self, execution_analytics, was_copied):
+    def handle_pipeline_completion(self, result: JobResult):
         """Callback engine interface triggered automatically upon sorting group completion."""
+        self._import_pending = False
         if getattr(self.winfo_toplevel(), "_closing", False) is True:
             return
-        preview = bool(self.active_sorter and self.active_sorter.preview_only)
+        execution_analytics = result.counts
+        was_copied = result.copy_mode
+        preview = result.preview
+        operation_errors = self.active_sorter.operation_errors if self.active_sorter else []
+        cancelled = result.outcome == JobOutcome.CANCELLED
+        has_errors = (
+            result.error_count > 0
+            or result.outcome in {JobOutcome.PARTIAL, JobOutcome.FAILED}
+        )
+        if preview:
+            if cancelled:
+                outcome = "Preview stopped; no files were changed."
+            elif has_errors:
+                outcome = "Preview incomplete; review the details below. No files were changed."
+            else:
+                outcome = "Preview complete; no files were changed."
+        elif cancelled:
+            outcome = (
+                "Import stopped. Completed copies were kept."
+                if was_copied else
+                "Import stopped. Completed moves remain and can be undone."
+            )
+            if has_errors:
+                outcome += " Some items need review."
+        elif has_errors:
+            outcome = "Import needs review. See the details below."
+        elif execution_analytics.get("ZIP Files Skipped", 0) and not result.total:
+            outcome = "No supported files were found in the scanned folders."
+        elif execution_analytics.get("Audio categories need review", 0):
+            held = execution_analytics["Audio categories need review"]
+            sounds = "sound" if held == 1 else "sounds"
+            outcome = (
+                f"No files imported; {held:,} {sounds} left at source for category review."
+                if not result.succeeded else
+                f"Import finished; {held:,} {sounds} left at source for category review."
+            )
+        elif execution_analytics.get("Samples imported to Needs review", 0):
+            review_count = execution_analytics["Samples imported to Needs review"]
+            sounds = "sound" if review_count == 1 else "sounds"
+            outcome = f"Import complete; {review_count:,} {sounds} in Samples / Needs review."
+        else:
+            outcome = "Import complete."
         if not preview:
             self.winfo_toplevel().event_generate("<<LibraryChanged>>", when="tail")
-            tab_matrix.rescan_suggestions()
+            import sound_match_dialog
+            sound_match_dialog.fingerprint_automatically(self.winfo_toplevel())
         self.write_console_message("=" * 65)
-        self.write_console_message("  INGESTION SUMMARY LEDGER DISPATCH")
+        self.write_console_message("Import summary")
         self.write_console_message("=" * 65)
         
         for record_stat, frequency in execution_analytics.items():
             if frequency > 0:
-                self.write_console_message(f" -> {record_stat:<45}: {frequency}")
+                label = (
+                    "Unsupported files skipped"
+                    if record_stat == "Non-audio Files Excluded"
+                    and getattr(self.active_sorter, "supported_only", False)
+                    else record_stat
+                )
+                self.write_console_message(f" -> {label:<45}: {frequency}")
         
         self.write_console_message("=" * 65)
-        self.write_console_message(
-            "Import finished with errors; review the details below."
-            if self.active_sorter and self.active_sorter.operation_errors
-            else "Import task finished."
-        )
+        self.write_console_message(outcome)
 
         if preview:
-            self.write_console_message("PREVIEW ONLY: no files were changed.")
+            self.write_console_message("Preview only: no files were changed.")
             records = self.active_sorter.preview_records
             for record in records[:100]:
                 destination = record.get("destination_path", record["destination"])
@@ -529,18 +616,25 @@ class ImportTab(ttk.Frame):
                     f" -> ... {len(records) - 100} additional preview records omitted."
                 )
 
-        for button in (self.preview_btn, self.apply_btn, self.export_btn):
+        for button in (self.preview_btn, self.apply_btn):
             button.config(state="normal")
         self.copy_radio.config(state="normal")
         self.move_radio.config(state="normal")
-        self.audio_only_check.config(state="normal")
-        self.supported_only_check.config(state="normal")
         self.cancel_btn.config(state="disabled")
+        self.cancel_btn.grid_remove()
+        self.export_btn.config(state="disabled")
+        self.export_btn.grid_remove()
         
         # 🌟 Build an itemized ingestion ledger string matching your tab entries
         lines = []
         if execution_analytics.get("Non-audio Files Excluded", 0):
-            lines.append(f"Non-audio files excluded: {execution_analytics['Non-audio Files Excluded']:,}")
+            lines.append(f"Unsupported files skipped: {execution_analytics['Non-audio Files Excluded']:,}")
+        zip_count = execution_analytics.get("ZIP Files Skipped", 0)
+        if zip_count:
+            lines.append(
+                f"ZIP files skipped: {zip_count:,}. They were left unchanged. "
+                "Extract them and import the extracted folders."
+            )
         for key in ("Serum 2 Resource Files Copied", "Serum 2 Resource Files Planned",
                     "Serum 2 Resource Folders Created"):
             if execution_analytics.get(key, 0):
@@ -553,17 +647,18 @@ class ImportTab(ttk.Frame):
             lines.append(f"• Loops Sorted by BPM/Key: {execution_analytics['Loops Separated by BPM & Key']}")
         if execution_analytics.get("One-Shots Grouped by Drum Type", 0) > 0:
             lines.append(f"• One-Shots Categorized: {execution_analytics['One-Shots Grouped by Drum Type']}")
+        if execution_analytics.get(sorter_engine.DEMO_STAT, 0) > 0:
+            lines.append(f"• Demo tracks: {execution_analytics[sorter_engine.DEMO_STAT]}")
         if execution_analytics.get("Skipped Duplicate Items", 0) > 0:
             action_verb = (
-                "Would skip" if self.active_sorter and self.active_sorter.preview_only and was_copied else
-                "Would merge with undo recovery" if self.active_sorter and self.active_sorter.preview_only else
+                "Would skip" if preview and was_copied else
+                "Would merge with undo recovery" if preview else
                 "Skipped" if was_copied else "Merged with undo recovery"
             )
             lines.append(f"• Identical Duplicates ({action_verb}): {execution_analytics['Skipped Duplicate Items']}")
         if execution_analytics.get("Errors/Skipped Files", 0) > 0:
             lines.append(f"• Errors/Skipped Items: {execution_analytics['Errors/Skipped Files']}")
-        operation_errors = self.active_sorter.operation_errors if self.active_sorter else []
-        if operation_errors:
+        if has_errors:
             lines.append("• Review required: see the detailed file errors in the activity log.")
             for failure in operation_errors[:25]:
                 self.write_console_message(
@@ -575,9 +670,7 @@ class ImportTab(ttk.Frame):
                     f"ERROR: {len(operation_errors) - 25} additional file errors omitted from the log."
                 )
 
-        summary = "\n".join(lines)
-        if not summary:
-            summary = "No audio files or presets required ingestion."
+        summary = "\n".join([format_job_summary(result), *lines])
 
         # 🌟 FIXED WINDOW SNAP CONSTRAINTS: 
         # Safely extract the absolute top-level root window using Tkinter's master dot notation name lookups
@@ -589,25 +682,15 @@ class ImportTab(ttk.Frame):
             except Exception:
                 master_window_container = self
 
-        mode_string = "Copy Mode" if was_copied else "Move Mode"
-
         self.bell()
-        cancelled = self.active_sorter and self.active_sorter.cancel_event.is_set()
-        outcome = (
-            "Import needs review; some files were not imported." if operation_errors else
-            ("Import cancelled; completed copies were kept." if was_copied else
-             "Import cancelled; completed moves remain and can be undone.") if cancelled else
-            "Preview complete; no files were changed." if preview else
-            f"Import complete under {mode_string}."
-        )
         setup_notice = ""
-        if isinstance(self.active_sorter, SerumResourceImporter):
+        if result.operation == "Serum 2 resource import":
             resource_folder = os.path.abspath(
                 os.path.join(self.active_sorter.dest, "Serum 2 Presets")
             )
             self.write_console_message(f"Serum 2 resource destination: {resource_folder}")
             setup_notice = f"\n\nSerum 2 resource destination:\n{resource_folder}"
-            if not preview and not cancelled and not operation_errors:
+            if not preview and not cancelled and not has_errors:
                 instructions = (
                     "NEXT STEP: In Serum 2 (opened inside Ableton), select this folder as "
                     "the presets/resource location to use the imported copy. Select the "
@@ -622,24 +705,38 @@ class ImportTab(ttk.Frame):
                 )
                 setup_notice += "\n\n" + instructions
                 self.write_console_message(instructions)
-        notification = messagebox.showwarning if operation_errors else messagebox.showinfo
-        notification(
-            "Ingestion Pipeline Complete", 
-            f"{outcome}\n\n"
-            f"Filing Summary:\n{summary}{setup_notice}",
-            parent=master_window_container  # 🌟 Forces the message window to stay locked directly over the main UI application window
-        )
+        notification = messagebox.showwarning if has_errors or cancelled or zip_count else messagebox.showinfo
+        held = tag_review_dialog.held_records(
+            getattr(self.active_sorter, "skipped_records", None) or [])
+        if held:
+            card = tag_review_dialog.summary_card(held)
+            self.write_console_message(card[0] + ". Use Review in the summary to see them.")
+            choice = themed_dialog(
+                master_window_container, "Import", f"{outcome}\n\nSummary:\n{summary}{setup_notice}",
+                [("Review…", "review"), ("OK", None)], default=None,
+                heading="Import preview finished" if preview else "Import finished", cards=[card],
+            )
+            if choice == "review":
+                tag_review_dialog.open_tag_review(
+                    self.winfo_toplevel(), held, os.path.normpath(self.active_sorter.dest))
+        else:
+            notification(
+                "Import",
+                f"{outcome}\n\n"
+                f"Summary:\n{summary}{setup_notice}",
+                parent=master_window_container  # 🌟 Forces the message window to stay locked directly over the main UI application window
+            )
         
         if self.status_lbl:
             self.status_lbl.config(
-                text=f" Application Status: {outcome}",
-                fg=gui_theme.THEME["accent_gold"] if operation_errors else gui_theme.THEME["accent_neon"],
+                text=f" Import: {outcome}",
+                fg=gui_theme.THEME["accent_gold"] if has_errors else gui_theme.THEME["accent_neon"],
             )
         if preview:
             plan = getattr(self.active_sorter, "reviewed_plan", None)
             complete = (
                 isinstance(plan, dict)
-                and not operation_errors
+                and not has_errors
                 and not cancelled
                 and self._preview_settings == self._settings_snapshot()
             )
@@ -648,24 +745,27 @@ class ImportTab(ttk.Frame):
                 self._reviewed_settings = self._settings_snapshot()
                 self.apply_btn.config(state="normal")
                 self.export_btn.config(state="normal")
+                self.export_btn.grid(
+                    row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 8),
+                )
                 self.import_status_var.set(
-                    "Preview complete. Review the activity, then apply or export this plan."
+                    "Preview complete. Import now to apply it, or save the plan."
                 )
             else:
                 self.reviewed_plan = None
                 self._reviewed_settings = None
-                self.apply_btn.config(state="disabled")
+                self.apply_btn.config(state="normal")
                 self.export_btn.config(state="disabled")
+                self.export_btn.grid_remove()
                 self.import_status_var.set(
-                    "Preview incomplete. Resolve errors and preview again; nothing was applied."
+                    "Preview incomplete; nothing was applied. Retry or import directly."
                 )
         else:
             self.reviewed_plan = None
             self._reviewed_settings = None
-            self.apply_btn.config(state="disabled")
+            self.apply_btn.config(state="normal")
             self.export_btn.config(state="disabled")
+            self.export_btn.grid_remove()
             self.import_status_var.set(outcome)
-        self.apply_btn.config(bg=gui_theme.THEME["btn_primary"] if self.reviewed_plan is not None
-                              else gui_theme.THEME["btn_secondary"])
-        self.preview_btn.config(bg=gui_theme.THEME["btn_secondary"] if self.reviewed_plan is not None
-                                else gui_theme.THEME["btn_primary"])
+        self.apply_btn.config(bg=gui_theme.THEME["btn_primary"])
+        self.preview_btn.config(bg=gui_theme.THEME["btn_secondary"])

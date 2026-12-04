@@ -14,10 +14,13 @@ _PREFIX_CATEGORIES = {
     "808": "Bass",
     "ARP": "Arp",
     "BASS": "Bass",
+    "BASSES": "Bass",
+    "BA": "Bass",
     "BS": "Bass",
     "CH": "Chord",
     "CHORD": "Chord",
     "DRUM": "Drums",
+    "DR": "Drums",
     "DRUMS": "Drums",
     "FX": "FX",
     "SFX": "FX",
@@ -26,6 +29,7 @@ _PREFIX_CATEGORIES = {
     "KEYS": "Keys",
     "KEYBOARD": "Keys",
     "PIANO": "Keys",
+    "PN": "Keys",
     "LD": "Lead",
     "LEAD": "Lead",
     "PAD": "Pad",
@@ -33,10 +37,17 @@ _PREFIX_CATEGORIES = {
     "PL": "Pluck",
     "PLUCK": "Pluck",
     "SEQ": "Sequence",
+    "SQ": "Sequence",
     "SEQUENCE": "Sequence",
     "SEQUENCES": "Sequence",
     "SYN": "Synth",
     "SYNTH": "Synth",
+    "SYNTHS": "Synth",
+    "TEXTURE": "Texture",
+    "TEXTURES": "Texture",
+    "AMBIENCE": "Texture",
+    "ATMOSPHERE": "Texture",
+    "ATMOSPHERES": "Texture",
     "NEUROBASS": "Bass",
     "SUBBASS": "Bass",
     "REESE": "Bass",
@@ -61,13 +72,15 @@ def _types(labels: Iterable[str]) -> set[str]:
 
 
 def category(filename: str, *, tags: Iterable[str] = (), folders: Iterable[str] = ()) -> str:
-    for labels in (tags, folders):
-        matches = _types(labels)
-        if matches:
-            return next(iter(matches)) if len(matches) == 1 else "Unsorted"
+    matches = _types(tags)
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else "Unsorted"
     match = re.match(r"^([A-Za-z0-9]+)(?:[\s_-]+)", Path(filename).stem)
     if match and match[1].upper() in _PREFIX_CATEGORIES:
         return _PREFIX_CATEGORIES[match[1].upper()]
+    matches = _types(folders)
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else "Unsorted"
     matches = _types(re.findall(r"[A-Za-z0-9]+", Path(filename).stem))
     return next(iter(matches)) if len(matches) == 1 else "Unsorted"
 
@@ -127,7 +140,9 @@ def _pack(filename: str, folders: Iterable[str]) -> list[str]:
     parts = [folder for folder in folders if folder.casefold() not in _CONTAINER_FOLDERS
              and not _types((folder,))]
     if parts:
-        return parts
+        # Preserve the pack root, but do not reproduce arbitrary vendor
+        # subfolders inside the destination taxonomy.
+        return [parts[0]]
     match = re.match(r"^([A-Z][A-Z0-9]{2,15})(?:[\s_-]+)", Path(filename).stem)
     if match and not _types((match[1],)):
         return [match[1]]
@@ -150,6 +165,12 @@ def destination(filename: str, configured_folder: str, *, source: str | None = N
 
 def is_resource_path(path: str) -> bool:
     return any(part.casefold() == "serum 2 presets" for part in Path(os.path.abspath(path)).parts)
+
+
+def is_review_protected(path: str) -> bool:
+    return (Path(path).suffix.lower() in PRESET_EXTENSIONS
+            or Path(path).suffix.lower() == ".fxb"
+            or is_resource_path(path))
 
 
 def is_resource_root(path: str) -> bool:

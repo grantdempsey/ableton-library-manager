@@ -115,7 +115,7 @@ class LibraryWorkflowIntegrationTests(unittest.TestCase):
         path = os.path.join(library, "deleted.wav")
         with open(path, "wb") as handle:
             handle.write(b"sample")
-        sorter_engine.index_asset(path, library, "test", 1.0, ["favorite"])
+        sorter_engine.index_asset(path, library, "test", 1.0, [])
         os.remove(path)
 
         sorter, (stats, _mode) = self._run_sorter(
@@ -204,6 +204,28 @@ class LibraryWorkflowIntegrationTests(unittest.TestCase):
         )
         self.assertEqual([], sorter.operation_errors)
 
+    def test_hidden_tag_duplicate_skip_does_not_create_undo_entry(self):
+        source = os.path.join(self.temp_dir.name, "incoming")
+        destination = os.path.join(self.temp_dir.name, "library")
+        logs = os.path.join(self.temp_dir.name, "logs")
+        os.makedirs(source)
+        path = os.path.join(source, "heavy_kick.wav")
+        target = os.path.join(destination, "Samples", "One-Shots", "Kicks", "heavy_kick.wav")
+        os.makedirs(os.path.dirname(target))
+        for sample in (path, target):
+            with open(sample, "wb") as handle:
+                handle.write(b"sample")
+        ableton_tags.TagEdit({}, hidden_assignments={path: {"Sounds|Lead"}}).commit()
+
+        with mock.patch.object(sorter_engine, "MOVE_LOG_DIR", logs):
+            sorter, (stats, _mode) = self._run_sorter(source, destination, copy_mode=False)
+        self.assertEqual(1, stats["Errors/Skipped Files"])
+        self.assertIn("hidden Live tags", sorter.operation_errors[0]["error"])
+        self.assertTrue(os.path.isfile(path))
+        self.assertTrue(os.path.isfile(target))
+        self.assertIsNone(sorter.move_log_path)
+        self.assertFalse(os.path.exists(logs) and os.listdir(logs))
+
     def test_repair_preserves_live_tags_and_index(self):
         source = os.path.join(self.temp_dir.name, "library", "Samples", "Samples")
         destination = os.path.join(self.temp_dir.name, "library", "Samples")
@@ -217,7 +239,7 @@ class LibraryWorkflowIntegrationTests(unittest.TestCase):
         result = sorter_engine.repair_nested_folder_files([
             {"source": path, "destination": target}
         ])
-        self.assertEqual({"moved": 1, "skipped": 0, "errors": []}, result)
+        self.assertEqual({"moved": 1, "moved_paths": [path], "skipped": 0, "errors": []}, result)
         self.assertEqual(["Sounds|Kick"], ableton_tags.sample_tags(target))
         self.assertEqual(["Sounds|Kick"], sorter_engine.get_indexed_asset(target)["ableton_tags"])
         self.assertIsNone(sorter_engine.get_indexed_asset(path))

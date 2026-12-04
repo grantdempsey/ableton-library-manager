@@ -168,7 +168,7 @@ class PerformanceLogTests(unittest.TestCase):
         )
         with mock.patch.object(library_jobs, "coordinator", library_jobs.LibraryJobCoordinator(
             self.root / "jobs.lock"
-        )):
+        )), mock.patch.object(sorter_engine, "DRUM_KEYWORDS", {"kick": "Kicks"}):
             sorter.start_parallel_sort()
             self.assertTrue(done.wait(30))
             sorter.worker_thread.join()

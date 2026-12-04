@@ -26,6 +26,12 @@ class RecoverySafetyTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        coordinator = mock.patch.object(
+            library_jobs, "coordinator",
+            library_jobs.LibraryJobCoordinator(self.root / "library_jobs.lock"),
+        )
+        coordinator.start()
+        self.addCleanup(coordinator.stop)
         self.library = self.root / "library"
         self.library.mkdir()
         for name, value in (
@@ -301,19 +307,96 @@ class RecoveryUiTests(unittest.TestCase):
         with mock.patch.object(
             sorter_engine, "recover_startup_transfers",
             return_value={"journals_found": 1, "recovered": 1, "errors": []},
-        ) as recovery, mock.patch("tkinter.messagebox.showinfo") as notice:
+        ) as recovery, mock.patch("tab_matrix.messagebox.showinfo") as notice:
             self.app._startup_recovery_pending = True
             self.app._start_startup_recovery()
             self.wait(lambda: not self.app._startup_recovery_pending)
 
         recovery.assert_called_once_with(str(self.library))
         notice.assert_called_once()
-        self.assertIn("1 interrupted transfer records", notice.call_args.args[1])
+        self.assertIn("1 unfinished file change was restored", notice.call_args.args[1])
+
+    def test_startup_warns_about_tag_recovery_and_defers_transfers(self):
+        with mock.patch.object(
+            ableton_tags, "find_tag_edit_recovery", return_value=["pending-tag.json"]
+        ), mock.patch.object(sorter_engine, "recover_startup_transfers") as transfers, mock.patch(
+            "tab_matrix.messagebox.showwarning"
+        ) as warning:
+            self.app._startup_recovery_pending = True
+            self.app._start_startup_recovery()
+            self.wait(lambda: not self.app._startup_recovery_pending)
+        transfers.assert_not_called()
+        self.assertIn("History / Recovery", warning.call_args.args[1])
+        self.assertIn("pending-tag.json", warning.call_args.args[1])
+
+    def test_history_recovery_scan_shows_progress_and_can_stop_at_minimum_size(self):
+        entered, release = threading.Event(), threading.Event()
+        def scan(_root, *, stop):
+            entered.set()
+            release.wait(5)
+            if stop():
+                raise ableton_tags.RecoveryScanStopped("Recovery check stopped. No files were changed.")
+            return []
+        self.app.open_history_recovery()
+        window = self.app._history_window
+        window.geometry("700x360")
+        self.app.update()
+        page = self.app.organize_panel
+        try:
+            with mock.patch.object(sorter_engine, "find_library_recovery", side_effect=scan), mock.patch(
+                "tab_organize.show_notice"
+            ) as notice:
+                page.scan_transfer_recovery()
+                self.wait(lambda: entered.is_set())
+                self.app.update()
+                self.assertTrue(self.app._history_recovery_indicator.winfo_ismapped())
+                self.assertTrue(self.app._history_recovery_stop.winfo_ismapped())
+                self.assertLessEqual(
+                    self.app._history_recovery_stop.winfo_rootx()
+                    + self.app._history_recovery_stop.winfo_width(),
+                    window.winfo_rootx() + window.winfo_width(),
+                )
+                self.app._history_recovery_stop.invoke()
+                release.set()
+                self.wait(lambda: not page._job_pending)
+                self.assertIn("No files were changed", notice.call_args.args[2])
+                self.assertFalse(self.app._history_recovery_indicator.winfo_ismapped())
+        finally:
+            release.set()
+
+    def test_history_recovery_shows_unstoppable_progress_and_conflicts(self):
+        entered, release = threading.Event(), threading.Event()
+        def recover(_paths):
+            entered.set()
+            release.wait(5)
+            return {"recovered": 0, "committed_tags": 0, "errors": ["changed sidecar"]}
+        self.app.open_history_recovery()
+        window = self.app._history_window
+        window.geometry("700x360")
+        page = self.app.organize_panel
+        page._recovery_checked_transfers = True
+        try:
+            with mock.patch.object(sorter_engine, "recover_library_changes", side_effect=recover), mock.patch(
+                "tab_organize.ask_confirm", return_value=True
+            ) as confirm, mock.patch("tab_organize.show_notice") as notice:
+                page.show_transfer_recovery(["pending-tag.json"])
+                self.wait(lambda: entered.is_set())
+                self.app.update()
+                self.assertIn("cannot be stopped safely", confirm.call_args.args[2])
+                self.assertTrue(self.app._history_recovery_indicator.winfo_ismapped())
+                self.assertFalse(self.app._history_recovery_stop.winfo_ismapped())
+                self.assertIn("cannot be stopped", self.app._history_recovery_status.cget("text"))
+                release.set()
+                self.wait(lambda: not page._job_pending)
+                self.assertEqual("Recovery needs review", notice.call_args.kwargs["heading"])
+                self.assertFalse(self.app._history_recovery_indicator.winfo_ismapped())
+        finally:
+            release.set()
 
     def test_startup_migration_failure_releases_process_lock(self):
         with mock.patch.object(
             sorter_engine, "initialize_runtime_storage", side_effect=OSError("migration fixture")
-        ), mock.patch("tkinter.messagebox.showerror") as error:
+        ), mock.patch("tab_matrix.messagebox.showerror") as error:
             self.app.__class__()
         error.assert_called_once()
         lease = library_jobs.coordinator.claim("verify lock release")
@@ -322,7 +405,7 @@ class RecoveryUiTests(unittest.TestCase):
 
     def test_cleanup_button_keeps_requested_size_with_long_backup_path_on_resize(self):
         page = self.app.organize_panel
-        self.app.tab_notebook.select(page)
+        self.app.open_library_workflow("organize")
         page.backup_location_var.set("Backup folder: " + str(self.library / ("long-folder-name-" * 12)))
         for width, height in ((1180, 760), (1020, 700), (1400, 800), (1020, 700)):
             self.app.geometry(f"{width}x{height}")
@@ -555,6 +638,9 @@ class RecoveryUiTests(unittest.TestCase):
             connection.execute(
                 "INSERT INTO asset_tags VALUES (?, 'legacy-label', 1, 'personal')", (str(self.sample),)
             )
+            connection.execute(
+                "INSERT INTO asset_tags VALUES (?, 'name:visible', 1, 'generated')", (str(self.sample),)
+            )
         connection.close()
         browser._open_discovery_filters()
         dialog = next(
@@ -569,7 +655,14 @@ class RecoveryUiTests(unittest.TestCase):
                 if result is not None:
                     return result
             return None
-        choices = find_list(dialog).get(0, "end")
+        listing = find_list(dialog)
+        deadline = time.monotonic() + 5
+        while str(listing.cget("state")) != "normal" and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual("normal", str(listing.cget("state")))
+        choices = listing.get(0, "end")
+        self.assertTrue(any("name:visible" in choice for choice in choices))
         self.assertFalse(any("legacy-label" in choice for choice in choices))
         self.assertNotIn("legacy-label", sorter_engine.get_asset_tags(str(self.sample)))
         dialog.destroy()

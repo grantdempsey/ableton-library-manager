@@ -26,16 +26,17 @@ class ExclusionsTab(ttk.Frame):
 
         self.setup_ui_layout()
         self.refresh_exclusion_list()
+        self.bind("<Visibility>", self._refresh_external_exclusions, add="+")
         try:
             pending = sorter_engine.pending_legacy_exclusions()
             if pending:
                 missing = sorted({name for entry in pending for name in entry["missing"]})
                 self.configuration_notice.config(
-                    text="Import/Organize is blocked until previous skipped folders are reviewed: "
+                    text="Import/Organize is blocked until previous exclusions are reviewed: "
                          + ", ".join(missing),
                 )
         except (OSError, ValueError) as error:
-            self.configuration_notice.config(text=f"Previous Skip Folders review failed: {error}")
+            self.configuration_notice.config(text=f"Previous exclusions review failed: {error}")
 
     def synchronize_backend_variables(self):
         """Maps the configuration loaded by application startup into the UI."""
@@ -48,6 +49,16 @@ class ExclusionsTab(ttk.Frame):
         # Guarantees unpitched loop containers are protected right out of the box
         if "No Key Info" not in self.active_exclusions_set:
             self.active_exclusions_set.add("No Key Info")
+
+    def _refresh_external_exclusions(self, event=None):
+        if event is not None and event.widget is not self:
+            return False
+        current = set(sorter_engine.IGNORED_DIRECTORIES) | {"No Key Info"}
+        if current == self.active_exclusions_set:
+            return False
+        self.active_exclusions_set = current
+        self.refresh_exclusion_list()
+        return True
 
     def update_configuration_state(self):
         """Lock edits once the shared profile has failed to load or save."""
@@ -88,7 +99,7 @@ class ExclusionsTab(ttk.Frame):
                 notice.config(
                     text=f"Configuration could not be saved. This list is read-only until it is repaired.\n{error}"
                 )
-            messagebox.showerror("Could not save skipped folders", str(error))
+            messagebox.showerror("Could not save exclusions", str(error))
             return False
         return True
 
@@ -97,24 +108,24 @@ class ExclusionsTab(ttk.Frame):
         t = gui_theme.THEME
 
         # 1. Main Simplified Title Header
-        header_lbl = ttk.Label(self, text="Folders to skip", font=("Segoe UI", 12, "bold"))
+        header_lbl = ttk.Label(self, text="Folder exclusions", font=("Segoe UI", 12, "bold"))
         header_lbl.pack(anchor="w", padx=15, pady=15)
         tk.Label(
             self,
             text="Add folder names that the app should leave alone while scanning. "
-                 "For example, you can skip a vendor library or a folder you do not want organized.",
+                 "Names are shown in lowercase and matched without regard to capitalization.",
             font=("Segoe UI", 9), bg=t["bg_dark"], fg=t["fg_muted"],
             justify="left", anchor="w", wraplength=900
         ).pack(fill="x", padx=15, pady=(0, 8))
 
         # 2. INPUT SELECTION TRAY
-        input_group = ttk.LabelFrame(self, text=" Add a folder name to skip ")
+        input_group = ttk.LabelFrame(self, text=" Add a folder to exclude ")
         input_group.pack(fill="x", padx=15, pady=10, ipady=5)
 
         f_row = tk.Frame(input_group, bg=t["bg_dark"])
         f_row.pack(fill="x", padx=15, pady=8)
 
-        self.ent_pattern = tk.Entry(f_row, font=("Consolas", 10), bg=t["bg_field"], fg=t["fg_light"], bd=1, relief="solid", insertbackground=t["fg_light"])
+        self.ent_pattern = tk.Entry(f_row, font=("Consolas", 10), bg=t["bg_field"], fg=t["fg_light"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["tag_enabled"], relief="flat", insertbackground=t["fg_light"])
         self.ent_pattern.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 10))
         self.ent_pattern.bind("<Return>", lambda e: self.add_exclusion_pattern())
 
@@ -132,7 +143,7 @@ class ExclusionsTab(ttk.Frame):
         )
         self.configuration_notice.pack(fill="x", padx=15, pady=(0, 4))
         self.btn_review = tk.Button(
-            self, text="Review previous settings", command=self.review_previous_settings,
+            self, text="Review previous exclusions", command=self.review_previous_settings,
             bg=t["btn_secondary"], fg=t["fg_light"],
         )
         self.btn_review.pack(anchor="w", padx=15, pady=(0, 4))
@@ -147,10 +158,7 @@ class ExclusionsTab(ttk.Frame):
         try:
             style = ttk.Style(self.master)
             style.configure("Exclusions.Treeview", background=t["bg_field"], foreground=t["fg_light"], fieldbackground=t["bg_field"], rowheight=24, font=("Segoe UI", 9))
-            
-            # Hide the table header completely by setting its font sizing constraints to zero
-            style.configure("Exclusions.Treeview.Heading", background=t["bg_panel"], foreground=t["bg_panel"], font=("Segoe UI", 0, "bold"), rowheight=0)
-            
+
             style.map("Exclusions.Treeview",
                 background=[("selected", t["tag_enabled"]), ("active", t["bg_field"])],
                 foreground=[("selected", "white"), ("active", t["fg_light"])]
@@ -162,24 +170,13 @@ class ExclusionsTab(ttk.Frame):
         t = gui_theme.THEME
 
         # 4. ENTRY LISTING TABLE WINDOW DISPLAY CONTAINER
-        grid_group = ttk.LabelFrame(self, text=" Folders currently skipped ")
+        grid_group = ttk.LabelFrame(self, text=" Excluded folders ")
         grid_group.pack(fill="both", expand=True, padx=15, pady=10)
-        self.btn_remove = tk.Button(
-            grid_group, text="Remove selected", font=("Segoe UI", 9),
-            bg=t["btn_secondary"], fg=t["fg_light"],
-            activebackground=t["btn_danger_hover"], activeforeground="white",
-            disabledforeground=t["fg_muted"], bd=1, padx=15, state="disabled",
-            command=self.remove_exclusion_pattern,
-        )
-        self.btn_remove.pack(side="bottom", anchor="e", padx=10, pady=(0, 10))
+        f_tree_frame = tk.Frame(grid_group, bg=t["bg_field"], bd=0, highlightthickness=1, highlightbackground=t["border"], highlightcolor=t["border"], relief="flat")
 
-        f_tree_frame = tk.Frame(grid_group, bg=t["bg_field"], bd=1, relief="solid")
-        f_tree_frame.pack(fill="both", expand=True, padx=10, pady=10)
-
-        # Using show="tree" instead of show="headings" entirely deletes the text header row block completely
-        self.tree = ttk.Treeview(f_tree_frame, columns=("pattern",), show="tree", style="Exclusions.Treeview", selectmode="browse")
-        
-        self.tree.column("#0", width=0, minwidth=0, stretch=False) # Strip out native padding column channel
+        self.tree = ttk.Treeview(f_tree_frame, columns=("pattern",), show="headings", style="Exclusions.Treeview", selectmode="browse")
+        self.tree.heading("pattern", text="Excluded folder")
+        self._sort_exclusions = gui_theme.make_table_sortable(self.tree)
         self.tree.column("pattern", stretch=True, anchor="w", minwidth=300)
         self.tree.pack(side="left", fill="both", expand=True)
 
@@ -188,7 +185,15 @@ class ExclusionsTab(ttk.Frame):
         self.tree.config(yscrollcommand=scroll.set)
         self.tree.bind("<<TreeviewSelect>>", lambda _event: self._update_remove_state())
 
-        self.focus_set()
+        self.btn_remove = tk.Button(
+            grid_group, text="Remove selected", font=("Segoe UI", 9),
+            bg=t["btn_secondary"], fg=t["fg_light"],
+            activebackground=t["btn_danger_hover"], activeforeground="white",
+            disabledforeground=t["fg_muted"], bd=1, padx=15, state="disabled",
+            command=self.remove_exclusion_pattern,
+        )
+        self.btn_remove.pack(side="bottom", anchor="e", padx=10, pady=(0, 10))
+        f_tree_frame.pack(fill="both", expand=True, padx=10, pady=10)
 
     def _update_remove_state(self):
         self.btn_remove.config(
@@ -198,25 +203,34 @@ class ExclusionsTab(ttk.Frame):
     def refresh_exclusion_list(self):
         """Wipes and re-populates active registry logs into layout grids accurately."""
         self.tree.delete(*self.tree.get_children())
-        if self.active_exclusions_set:
-            try:
-                for item in sorted(list(self.active_exclusions_set)):
-                    if item:
-                        self.tree.insert("", tk.END, values=(item,))
-            except Exception:
-                pass
+        self._exclusion_rows = {}
+        groups = {}
+        for item in sorted(self.active_exclusions_set, key=lambda value: (value.casefold(), value)):
+            if item:
+                groups.setdefault(item.casefold(), []).append(item)
+        for items in groups.values():
+            row = self.tree.insert("", tk.END, values=(items[0].lower(),))
+            self._exclusion_rows[row] = set(items)
+        self._sort_exclusions()
         self._update_remove_state()
 
     def add_exclusion_pattern(self):
         if self.update_configuration_state():
             return
+        if self._refresh_external_exclusions():
+            messagebox.showwarning(
+                "Exclusions updated",
+                "The exclusions changed elsewhere. Review the refreshed list and try again.",
+                parent=self,
+            )
+            return
         token = self.ent_pattern.get().strip()
         if not token:
-            messagebox.showwarning("Validation Error", "Exclusion token matching string field cannot be blank.")
+            messagebox.showwarning("Type a folder name", "Type the name of a folder to skip, then choose Add folder.")
             return
             
-        if token in self.active_exclusions_set:
-            messagebox.showinfo("Ignored Duplicated Pattern", "Specified exclusion path string pattern is already active.")
+        if token.casefold() in {item.casefold() for item in self.active_exclusions_set}:
+            messagebox.showinfo("Already excluded", "That folder name is already excluded; capitalization does not matter.")
             return
             
         self.active_exclusions_set.add(token)
@@ -228,9 +242,10 @@ class ExclusionsTab(ttk.Frame):
     def review_previous_settings(self):
         if self.update_configuration_state():
             return
-        lease = gui_theme.claim_library_job(self, "Skip Folders review")
+        lease = gui_theme.claim_library_job(self, "Exclusions review")
         if lease is None:
             return
+        merged = 0
         try:
             pending = sorter_engine.pending_legacy_exclusions()
             if not pending:
@@ -249,43 +264,55 @@ class ExclusionsTab(ttk.Frame):
                 }]
             for entry in pending:
                 if not ask_confirm(
-                    self.winfo_toplevel(), "Restore previous skipped folders?",
+                    self.winfo_toplevel(), "Restore previous exclusions?",
                     f"Profile: {entry['path']}\n\nFolders: {', '.join(entry['missing'])}\n\n"
-                    "Merge these into the current Skip Folders list? Other settings are not replaced.",
-                    "Merge skipped folders",
+                    "Merge these into the current exclusions list? Other settings are not replaced.",
+                    "Merge exclusions",
                 ):
                     continue
                 sorter_engine.merge_legacy_exclusions(
                     entry["path"], expected_digest=entry.get("digest"),
                 )
-            self.active_exclusions_set = set(sorter_engine.IGNORED_DIRECTORIES) | {"No Key Info"}
-            self.refresh_exclusion_list()
+                merged += 1
             remaining = sorter_engine.pending_legacy_exclusions()
             self.configuration_notice.config(
-                text="Previous skipped folders still need review before sorting."
-                if remaining else "Skip Folders settings saved in the shared per-user profile."
+                text="Previous exclusions still need review before sorting."
+                if remaining else "Exclusions saved in the shared per-user profile."
             )
         except (OSError, ValueError) as error:
-            messagebox.showerror("Could not review previous skipped folders", str(error), parent=self)
+            saved = f"{merged} profile(s) were merged before the error. " if merged else ""
+            messagebox.showerror("Could not review previous exclusions", saved + str(error), parent=self)
         finally:
+            self.active_exclusions_set = set(sorter_engine.IGNORED_DIRECTORIES) | {"No Key Info"}
+            self.refresh_exclusion_list()
             lease.release()
 
     def remove_exclusion_pattern(self):
         """Removes a chosen directory pattern from backend rules with an active safety verification gate."""
         if self.update_configuration_state():
             return
+        if self._refresh_external_exclusions():
+            messagebox.showwarning(
+                "Exclusions updated",
+                "The exclusions changed elsewhere. Review the refreshed list and try again.",
+                parent=self,
+            )
+            return
         selected_target = self.tree.selection()
         if not selected_target:
-            messagebox.showwarning("Selection Error", "Please highlight a target exclusion layout line to drop.")
+            messagebox.showwarning(
+                "Selection Error", "Select an excluded folder from the list first.",
+            )
             return
             
-        values = self.tree.item(selected_target, "values")
+        values = self.tree.item(selected_target[0], "values")
         if values and len(values) > 0:
             actual_token = values[0]
+            saved_tokens = self._exclusion_rows[selected_target[0]]
             
             # 🚨 BASELINE SAFETY SYSTEM INTENT EXCLUSION:
             # Prevents you from accidentally removing core engine layout protection routes
-            if actual_token == "No Key Info":
+            if actual_token.casefold() == "no key info":
                 show_notice(
                     self.winfo_toplevel(), "Permission Denied",
                     "The 'No Key Info' rule is a built-in guard that keeps unpitched samples out of key-based sorting.\n\n"
@@ -302,7 +329,14 @@ class ExclusionsTab(ttk.Frame):
             )
             
             if confirm_purge:
-                if actual_token in self.active_exclusions_set:
-                    self.active_exclusions_set.remove(actual_token)
+                if self._refresh_external_exclusions():
+                    messagebox.showwarning(
+                        "Exclusions updated",
+                        "The exclusions changed while you were confirming. Review the refreshed list and try again.",
+                        parent=self,
+                    )
+                    return
+                if saved_tokens & self.active_exclusions_set:
+                    self.active_exclusions_set.difference_update(saved_tokens)
                     self.flush_changes_to_backend_memory()
                     self.refresh_exclusion_list()

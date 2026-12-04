@@ -7,8 +7,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 import ableton_tags
+from job_progress import JobOutcome, JobResult
 import sorter_engine
 from tab_import import ImportTab
+import tab_organize
 from tab_organize import OrganizeTab
 
 
@@ -65,9 +67,9 @@ class CollisionPlanningTests(unittest.TestCase):
 
     def test_preview_and_move_reserve_exact_names_in_stable_source_order(self):
         sources = {
-            self.sample("z/kick.wav", b"third"): "kick_2.wav",
-            self.sample("a/kick.wav", b"first"): "kick.wav",
-            self.sample("m/kick.wav", b"second"): "kick_1.wav",
+            self.sample("z/kick_1.wav", b"third"): "kick_1 (duplicate_name_2).wav",
+            self.sample("a/kick_1.wav", b"first"): "kick_1.wav",
+            self.sample("m/kick_1.wav", b"second"): "kick_1 (duplicate_name).wav",
         }
         for _ in range(2):
             preview = self.run_worker(preview=True)
@@ -84,9 +86,9 @@ class CollisionPlanningTests(unittest.TestCase):
         for source, name in sources.items():
             self.assertFalse(source.exists())
             self.assertTrue((self.target / name).is_file())
-        self.assertEqual(b"first", (self.target / "kick.wav").read_bytes())
-        self.assertEqual(b"second", (self.target / "kick_1.wav").read_bytes())
-        self.assertEqual(b"third", (self.target / "kick_2.wav").read_bytes())
+        self.assertEqual(b"first", (self.target / "kick_1.wav").read_bytes())
+        self.assertEqual(b"second", (self.target / "kick_1 (duplicate_name).wav").read_bytes())
+        self.assertEqual(b"third", (self.target / "kick_1 (duplicate_name_2).wav").read_bytes())
         result = sorter_engine.undo_move_log(moved.move_log_path)
         self.assertEqual({"restored": 3, "skipped": 0, "errors": []}, result)
         self.assertTrue(all(source.exists() for source in sources))
@@ -115,35 +117,35 @@ class CollisionPlanningTests(unittest.TestCase):
     def test_existing_files_folders_and_suffix_duplicates_have_exact_plan(self):
         self.target.mkdir(parents=True)
         (self.target / "kick.wav").mkdir()
-        (self.target / "kick_1.wav").write_bytes(b"other")
-        (self.target / "kick_2.wav").write_bytes(b"same")
+        (self.target / "kick (duplicate_name).wav").write_bytes(b"other")
+        (self.target / "kick (duplicate_name_2).wav").write_bytes(b"same")
         source = self.sample("kick.wav", b"same")
         preview = self.run_worker(preview=True, copy_mode=True)
         record = preview.preview_records[0]
         self.assertEqual("duplicate", record["action"])
-        self.assertEqual(str(self.target / "kick_2.wav"), record["destination_path"])
+        self.assertEqual(str(self.target / "kick (duplicate_name_2).wav"), record["destination_path"])
         copied = self.run_worker(copy_mode=True)
         self.assertEqual([], copied.operation_errors)
         self.assertEqual(1, copied.stats["Skipped Duplicate Items"])
         self.assertTrue(source.exists())
-        self.assertFalse((self.target / "kick_3.wav").exists())
+        self.assertFalse((self.target / "kick (duplicate_name_3).wav").exists())
 
-    def test_crc_collision_never_deletes_different_source_audio(self):
+    def test_name_collision_never_deletes_different_source_audio(self):
         source = self.sample("kick.wav", b"different")
         self.target.mkdir(parents=True)
         destination = self.target / "kick.wav"
         destination.write_bytes(b"original")
-        with mock.patch.object(sorter_engine, "calculate_crc32", return_value="same-crc"):
-            moved = self.run_worker()
+        moved = self.run_worker()
         self.assertEqual([], moved.operation_errors)
         self.assertEqual(0, moved.stats["Skipped Duplicate Items"])
         self.assertEqual(b"original", destination.read_bytes())
-        self.assertEqual(b"different", (self.target / "kick_1.wav").read_bytes())
+        self.assertEqual(b"different", (self.target / "kick (duplicate_name).wav").read_bytes())
         self.assertFalse(source.exists())
 
     def test_literal_suffix_names_cannot_share_a_reserved_destination(self):
         for name, contents in (
-            ("a/kick.wav", b"one"), ("b/kick.wav", b"two"), ("c/kick_1.wav", b"three"),
+            ("a/kick.wav", b"one"), ("b/kick.wav", b"two"),
+            ("c/kick (duplicate_name).wav", b"three"),
         ):
             self.sample(name, contents)
         preview = self.run_worker(preview=True)
@@ -165,11 +167,11 @@ class CollisionPlanningTests(unittest.TestCase):
             preview = self.run_worker(preview=True)
             self.assertEqual([], preview.operation_errors)
             records = {r["source"]: r for r in preview.preview_records}
-            self.assertEqual(str(self.target / "lead_1.fxp"), records[str(preset)]["destination_path"])
+            self.assertEqual(str(self.target / "lead (duplicate_name).fxp"), records[str(preset)]["destination_path"])
             worker = self.run_worker()
         self.assertEqual([], worker.operation_errors)
         self.assertEqual(b"audio", (self.target / "lead.fxp" / "kick.wav").read_bytes())
-        self.assertEqual(b"preset", (self.target / "lead_1.fxp").read_bytes())
+        self.assertEqual(b"preset", (self.target / "lead (duplicate_name).fxp").read_bytes())
         self.assertFalse(source.exists())
 
     def test_existing_hard_link_is_reported_as_conflict_before_transfer(self):
@@ -233,7 +235,7 @@ class CollisionPlanningTests(unittest.TestCase):
         self.assertEqual(1, len(worker.operation_errors))
         self.assertEqual(b"source", source.read_bytes())
         self.assertEqual(b"external", (self.target / "kick.wav").read_bytes())
-        self.assertFalse((self.target / "kick_1.wav").exists())
+        self.assertFalse((self.target / "kick (duplicate_name).wav").exists())
         self.assertIsNone(worker.move_log_path)
 
     def test_copy_preview_uses_copy_action_and_keeps_source_after_execution(self):
@@ -263,11 +265,11 @@ class CollisionPlanningTests(unittest.TestCase):
     def test_rule_changes_during_planning_abort_before_any_transfer(self):
         sources = [self.sample(f"{letter}/kick.wav", b"sample") for letter in ("a", "b")]
         worker = self.worker()
-        plan = worker.process_single_file
-        def changed(root, filename):
-            plan(root, filename)
+        plan = worker._process_single_file_steps
+        def changed(root, filename, executor=None):
+            yield from plan(root, filename, executor)
             sorter_engine.DRUM_KEYWORDS = {r"\bkick\b": "Changed Folder"}
-        with mock.patch.object(worker, "process_single_file", side_effect=changed):
+        with mock.patch.object(worker, "_process_single_file_steps", side_effect=changed):
             worker.start_parallel_sort()
             worker.worker_thread.join(10)
         self.assertEqual(1, len(worker.operation_errors))
@@ -396,6 +398,7 @@ class CollisionPlanningTests(unittest.TestCase):
         panel = mock.MagicMock()
         panel.active_sorter.preview_only = True
         panel.active_sorter.operation_errors = []
+        panel.active_sorter.zip_finalization = None
         panel.active_sorter.cancel_event.is_set.return_value = False
         panel.active_sorter.preview_records = [{
             "filename": "kick.wav", "source": "incoming/kick.wav",
@@ -406,7 +409,12 @@ class CollisionPlanningTests(unittest.TestCase):
         with mock.patch("tab_import.tab_matrix.rescan_suggestions"), mock.patch(
             "tab_import.messagebox.showinfo"
         ):
-            ImportTab.handle_pipeline_completion(panel, {}, True)
+            ImportTab.handle_pipeline_completion(
+                panel,
+                JobResult(
+                    "Import", JobOutcome.COMPLETED, preview=True, copy_mode=True,
+                ),
+            )
         messages = "\n".join(call.args[0] for call in panel.write_console_message.call_args_list)
         self.assertIn("library/Kicks/kick_1.wav", messages)
         self.assertIn("duplicate", messages.lower())
@@ -428,6 +436,7 @@ class CollisionPlanningTests(unittest.TestCase):
         panel.progress_bar = mock.MagicMock()
         panel.progress_text_var = mock.Mock()
         panel.library_dir_var.get.return_value = str(self.library)
+        panel._check_plan_sounds = lambda moves, root, present: present(())
         panel.preview_sorter.preview_records = [
             {"source": str(self.incoming / "kick.wav"), "filename": "kick.wav",
              "destination": str(self.target), "destination_path": str(self.target / "kick_1.wav"),
@@ -437,13 +446,54 @@ class CollisionPlanningTests(unittest.TestCase):
              "action": "duplicate", "collision": "identical"},
         ]
         with mock.patch("tab_organize.themed_dialog", return_value=False) as dialog:
-            OrganizeTab.show_preview_results(panel, {}, False)
+            OrganizeTab.show_preview_results(
+                panel, JobResult("Organization", JobOutcome.COMPLETED, preview=True)
+            )
         message = dialog.call_args.args[2].lower()
         self.assertIn("1", message)
         self.assertIn("duplicate", message)
         self.assertIn("rename", message)
         messages = "\n".join(call.args[0] for call in panel.write_console_message.call_args_list)
         self.assertIn(str(self.target / "kick_1.wav"), messages)
+
+    def test_organize_preview_sound_check_is_advice_and_can_be_skipped(self):
+        panel = mock.MagicMock()
+        panel.after = lambda _ms, callback: callback()
+        records = [{"source": "a.wav"}]
+        misfit = {"folder": "Kicks", "checked": 6, "agree": 1, "other": "Snares"}
+        shown = []
+        sound_match = tab_organize.sound_match_dialog.sound_match
+        with mock.patch.object(sound_match, "fingerprints_exist", return_value=True), \
+                mock.patch.object(sound_match, "plan_targets", return_value={"Kicks": ()}), \
+                mock.patch.object(sound_match, "plan_misfits", return_value=[misfit]), \
+                mock.patch.object(tab_organize.gui_theme, "start_background_job",
+                                  side_effect=lambda owner, target, **kw: target() or object()):
+            OrganizeTab._check_plan_sounds(panel, records, "lib", shown.append)
+        self.assertEqual([[misfit]], shown)
+        self.assertFalse(panel.preview_running)
+        card = OrganizeTab._misfit_card(panel, [misfit])
+        self.assertIn("5 of 6 checked sound more like Snares", card[1])
+        self.assertIn("doesn't change the plan", card[1])
+
+        # Skip shows the preview at once; a late result is ignored.
+        panel = mock.MagicMock()
+        panel.after = lambda _ms, callback: None
+        shown = []
+        with mock.patch.object(sound_match, "fingerprints_exist", return_value=True), \
+                mock.patch.object(sound_match, "plan_targets", return_value={"Kicks": ()}), \
+                mock.patch.object(tab_organize.gui_theme, "start_background_job", return_value=object()):
+            OrganizeTab._check_plan_sounds(panel, records, "lib", shown.append)
+        self.assertEqual([], shown)
+        skip = panel.btn_cancel.configure.call_args_list[-1].kwargs
+        self.assertEqual("Skip sound check", skip["text"])
+        skip["command"]()
+        skip["command"]()
+        self.assertEqual([()], shown)
+
+        with mock.patch.object(sound_match, "fingerprints_exist", return_value=False):
+            shown = []
+            OrganizeTab._check_plan_sounds(mock.MagicMock(), records, "lib", shown.append)
+        self.assertEqual([()], shown)
 
 
 if __name__ == "__main__":
