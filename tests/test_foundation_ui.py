@@ -1548,11 +1548,12 @@ class FoundationUiTests(unittest.TestCase):
         def analyze(_root, *, progress_callback, cancel_event, **_options):
             progress_callback("Checking the test library...")
             started.set()
-            if not cancel_event.wait(5):
+            if not cancel_event.wait(30):
                 raise RuntimeError("The test did not cancel the report.")
             raise sorter_engine.BloatAnalysisCancelled("Stopped")
 
         with mock.patch("tab_organize.themed_dialog", return_value="quick"), \
+                mock.patch("tab_organize.messagebox.showerror") as error, \
                 mock.patch.object(gui_theme, "claim_library_job", return_value=mock.Mock()), \
                 mock.patch.object(sorter_engine, "analyze_bloat_candidates", side_effect=analyze), \
                 mock.patch(
@@ -1563,6 +1564,7 @@ class FoundationUiTests(unittest.TestCase):
             root.update()
             workflow.refine_clutter_button.invoke()
             self.assertTrue(started.wait(5))
+            self.addCleanup(workflow.organize_panel._bloat_report_cancel_event.set)
             root.update()
             self.assertEqual("normal", str(workflow.refine_review_button.cget("state")))
             self.assertEqual("normal", str(workflow.refine_stop_button.cget("state")))
@@ -1593,6 +1595,7 @@ class FoundationUiTests(unittest.TestCase):
             self.assertEqual("normal", str(workflow.refine_review_button.cget("state")))
             self.assertEqual("normal", start_button.cget("state"))
             self.assertFalse(workflow.refine_progress.winfo_ismapped())
+            error.assert_not_called()
 
     def test_duplicate_check_offers_near_review_and_optional_exact_scan_with_visible_stop(self):
         root = self.create_root()
@@ -6214,6 +6217,12 @@ class FoundationUiTests(unittest.TestCase):
         scaling = root.tk.call("tk", "scaling")
         self.addCleanup(root.tk.call, "tk", "scaling", scaling)
         root.tk.call("tk", "scaling", 2.0)
+        path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "AbletonLibraryManager.pyw")
+        loader = importlib.machinery.SourceFileLoader("duplicate_layout_app", path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        application = importlib.util.module_from_spec(spec)
+        loader.exec_module(application)
+        application.ProductionStudioManagerApp.set_application_styling_theme(root)
         paths = []
         candidates = []
         for index in range(3):

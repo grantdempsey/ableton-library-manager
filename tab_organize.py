@@ -2742,9 +2742,9 @@ class OrganizeTab(ttk.Frame):
         instructions = tk.Label(
             window,
             text=(
-                "Expand a group to compare its sounds. Mark individual sounds; "
-                "Favorites stay protected and nothing moves before preview. "
-                "Similarity compares each sound's fingerprint to the group's reference."
+                "Expand groups to compare; mark individual sounds. Favorites stay protected; "
+                "review choices before moving. Similarity uses the group reference; "
+                "near matches are not exact copies."
             ) + (" " + getattr(self, "_bloat_duplicate_warning", "")) if duplicate_review else (
                 (
                     "Use Previous/Next or Show to browse groups (Alt+Left/Right). "
@@ -2766,8 +2766,8 @@ class OrganizeTab(ttk.Frame):
             ))
         if duplicate_review:
             instructions.configure(text=instructions.cget("text") +
-                                   " Folder fit compares Live tags or saved audio, not names alone. "
-                                   "Hints never change quarantine marks or the kept exact copy.")
+                                   " Folder fit uses Live tags or saved audio, not names. "
+                                   "Hints never change marks or the kept copy.")
         instructions.bind(
             "<Configure>", lambda event: instructions.configure(wraplength=max(1, event.width))
         )
@@ -3875,9 +3875,8 @@ class OrganizeTab(ttk.Frame):
                             changed = True
                             unavailable = sum(hint["label"] == "Cannot check" for hint in folder_hints.values())
                             folder_hint_summary = (
-                                f"Folder check complete. {unavailable:,} sound(s) could not be checked. "
-                                "Select a sound for the reason; "
-                                "near matches are not confirmed copies."
+                                f"Folder check complete. {unavailable:,} could not be checked. "
+                                "Select a sound for details."
                             )
                         elif kind == "stopped":
                             folder_hint_summary = (

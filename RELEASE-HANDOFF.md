@@ -132,6 +132,23 @@ removing its files; no filesystem errors are ignored. All 133 focused inspector,
 cancellation, and short-screen checks passed locally. Current-revision Windows
 and macOS validation is still required before creating the tag.
 
+The `0ce0888` Windows runs confirmed real layout pressure, not just late native
+events: the short-screen table settled at 65 pixels and still failed the
+stronger 80-pixel requirement. Duplicate help and the folder-check summary
+are now shorter, retaining protection, preview, comparison limits, hint
+semantics, and every failure count. The themed 2x fixture now reserves 82
+pixels on the simulated 1024-by-720 display; its actual window was inspected
+and closed without touching personal content. Inspector cleanup passed both
+Windows runs.
+
+That revision's Intel source run timed out in an unexpected modal error from
+the clutter cancellation fixture: its five-second fake-worker deadline
+expired while the test was navigating screens. The fixture now uses the same
+bounded 30-second gate as folder cancellation, always releases cancellation
+during cleanup, and explicitly asserts that no error dialog was requested.
+The actual Stop/result assertions and five-second post-cancel deadline remain.
+All 21 related duplicate, folder-hint, and cancellation checks passed locally.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
