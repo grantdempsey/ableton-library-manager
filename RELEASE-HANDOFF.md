@@ -2,10 +2,10 @@
 
 Updated December 3, 2026 (local audit).
 
-## Authorized rc.10 publication — December 3, 2026
+## Authorized publication and rc.11 preparation — December 3, 2026
 
 The user approved committing, pushing, tagging and publishing the unsigned
-rc.10 prerelease after Windows and both macOS checks pass. The local test
+prerelease after Windows and both macOS checks pass. The local test
 package below is not the final download: CI must rebuild from the reviewed
 clean revision. Final platform downloads must have matching embedded source
 identities and checksums before the existing gated workflow publishes.
@@ -13,12 +13,23 @@ Line endings for generated category references, audio requirements and bundled
 license text are pinned to LF so Windows and macOS hash the same source bytes.
 Do not bypass failed checks, normal OS protections or native acceptance limits.
 
-## rc.10 local release preparation — December 3, 2026
+Source `9517ddf9201c0160819eddaa6ebcb1c8582b1bff` was committed and pushed
+on `release/v2.2.0-rc.10` with tag `v2.2.0-rc.10`. Its gated
+[publication run](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47279621105)
+correctly blocked publication: NumPy 2.5.5 requires Python 3.12+, and ONNX
+Runtime 1.32.0 has no Intel Mac wheels. The failed tag will not be moved.
 
-The prepared version is **2.2.0-rc.10**. It has not been committed, pushed,
-tagged or published. The user requested release; publication authorization
-could not be confirmed while they were unavailable. Do not treat this local
-test ZIP as a clean-revision release asset.
+The corrected candidate is **v2.2.0-rc.11**. Python 3.11 selects NumPy 2.4.6;
+newer runtimes retain 2.5.5. Intel macOS uses Python 3.13 and ONNX Runtime
+1.23.2, the last published Intel wheel. Other targets retain ONNX Runtime
+1.32.0. These choices were checked against published package metadata;
+current-revision source, bundled and native CI must still pass.
+
+## Historical rc.10 local release preparation — December 3, 2026
+
+The earlier local version was **2.2.0-rc.10**. This section records evidence
+collected before authorization and before the failed tagged CI run above.
+Do not treat this local test ZIP as a clean-revision release asset.
 
 The current unsigned local Windows checkout is
 `release_builds/AbletonLibraryManager-v2.2.0-rc.10-windows-local-test-6b0256287d65.zip`.
@@ -49,18 +60,15 @@ run remotely. GitHub's latest successful publication checked December 3 remains
 the old rc.9 run `43373222115`, source
 `de81d17159ffa343efe0bcb82a95ad2ca9b2d9fd`; it is not evidence for rc.10.
 
-Next publication steps:
+Remaining publication steps for the corrected candidate:
 
-1. Confirm rc.10 prerelease versus stable release and authorization to commit,
-   push, tag and publish. rc.10 is the recommended target while extended native
-   acceptance and the underlying playback fault remain unresolved.
-2. Review and commit the intended tracked and untracked application changes,
-   excluding local library/configuration/runtime data. The worktree contains
-   substantial changes since rc.9; do not indiscriminately stage all files.
+1. Keep the approved unsigned-prerelease scope while extended native acceptance
+   and the underlying playback fault remain unresolved.
+2. Commit the dependency correction as rc.11 without rewriting the rc.10 tag.
 3. Push the reviewed revision for Windows and both macOS CI checks. The existing
    `v*-rc.*` tag workflow automatically publishes an unsigned prerelease only
    after both platform workflows pass and their clean source identities match.
-   Do not push the rc.10 tag before publication is authorized.
+   The user has authorized this gated publication.
 4. Verify the resulting downloads and checksums, update the README's published
    release link/status, and record remaining native/Live/Serum/XO limitations.
    A stable release still needs the hands-on gates in RELEASE-ACCEPTANCE.md.

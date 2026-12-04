@@ -635,7 +635,7 @@ reconciliation is not covered.
 
 ## Distribution status
 
-The next candidate, **v2.2.0-rc.10**, is being prepared for Windows x64, macOS
+The next candidate, **v2.2.0-rc.11**, is being prepared for Windows x64, macOS
 Apple Silicon and macOS Intel. See [candidate release notes](RELEASE-NOTES.md)
 for changes and known limitations. It is not yet published.
 The published candidate remains **v2.2.0-rc.9**; its assets predate the current
@@ -1287,6 +1287,10 @@ data if needed) with its Apache-2.0 license and notice in `licenses/clap-model`,
 fingerprinting needs no download in packaged apps. The currently tested environment
 is Python 3.14 on Windows; the build tool version is recorded in
 `requirements-build.txt`.
+For Intel Macs, use Python 3.11–3.13: the last available Intel ONNX Runtime
+wheel is 1.23.2 and does not support Python 3.14. Apple Silicon and Windows
+use ONNX Runtime 1.32.0. Python 3.11 uses NumPy 2.4.6; newer runtimes use
+NumPy 2.5.5. The dependency file selects these compatible pins automatically.
 
 ```powershell
 python -m pip install -r requirements-build.txt
@@ -1315,7 +1319,7 @@ Adding the workflow is not evidence of a successful remote run.
 
 macOS builds must be produced on a Mac; a Windows build is not a Mac app.
 The manual `macOS release validation` GitHub workflow prepares separate Apple
-Silicon and Intel runs: source tests, native PyInstaller builds, embedded-code
+Silicon (Python 3.14) and Intel (Python 3.13) runs: source tests, native PyInstaller builds, embedded-code
 fixtures, and fresh/upgrade startup plus native Quit smoke. The prepared workflow
 passed on both architectures in
 [run 40620273566](https://github.com/grantdempsey/ableton-library-manager/actions/runs/40620273566)

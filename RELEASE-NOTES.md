@@ -1,14 +1,19 @@
-# v2.2.0-rc.10
+# v2.2.0-rc.11
 
 This is an **unsigned prerelease for testing**, not a signed/notarized stable
 distribution. Keep normal OS protections enabled. If the app is blocked, record
 the message; do not disable protections or remove quarantine.
 
-These notes describe rc.10, not the older published rc.9 downloads. Release
+These notes describe rc.11, not the older published rc.9 downloads. Release
 publication requires Windows and both macOS validation jobs to pass for the
 same clean source revision.
 
 ## What's new
+
+- Corrected release dependency pins for Python 3.11 and Intel Macs. Intel Mac
+  packages use Python 3.13 and ONNX Runtime 1.23.2; Windows and Apple Silicon
+  retain Python 3.14 and ONNX Runtime 1.32.0. The rc.10 build was blocked before
+  publication by these dependency checks.
 
 - Windows sample-review windows can be minimized and restored without losing
   pending marks. The main window remains blocked until the review closes.
