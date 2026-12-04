@@ -1442,7 +1442,13 @@ class ListeningWindow(_SoundTableWindow):
         self.update_buttons()
 
     def play_row(self, event):
-        if self.tree.identify_region(event.x, event.y) not in {"tree", "cell"}:
+        region = self.tree.identify_region(event.x, event.y)
+        if region == "heading":
+            command = self.tree.heading(self.tree.identify_column(event.x), "command")
+            if command:
+                self.tree.tk.call(command)
+            return "break"
+        if region not in {"tree", "cell"}:
             return
         if self.type_review and self.tree.identify_column(event.x) == "#1":
             return "break"

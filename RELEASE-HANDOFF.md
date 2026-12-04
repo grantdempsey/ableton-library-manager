@@ -79,8 +79,11 @@ personal-library window was changed. These are not substitutes for green CI.
 The `3290eb4` Apple Silicon run passed all source cases except the heading
 click test. A local rapid-click regression then reproduced unintended playback
 from heading double-clicks: the row-playback binding did not check the clicked
-region. Row-release/playback handlers now ignore headings without swallowing Tk's built-in
-heading sorting. The regression continues to require ascending/descending
+region. Row-release/playback handlers distinguish headings from rows.
+The next native run confirmed that Mac Tk can return a data-row ID at heading
+coordinates, causing its default double-click handler to toggle a row instead
+of sorting. Heading double-clicks now invoke the existing heading sort command
+explicitly. The regression continues to require ascending/descending
 sorts, unchanged selections/checks, and no playback from heading clicks.
 
 ## Historical rc.10 local release preparation — December 3, 2026
