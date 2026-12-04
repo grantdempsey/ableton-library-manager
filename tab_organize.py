@@ -629,6 +629,7 @@ class OrganizeTab(ttk.Frame):
             self.scan_nested_btn.focus_set()
         self.update_idletasks()
         self._resize_workspace()
+        self._organize_canvas.yview_moveto(1 if self.repair_group_open else 0)
 
     def _settings_snapshot(self):
         library = self.library_dir_var.get().strip()
@@ -6690,6 +6691,8 @@ class OrganizeTab(ttk.Frame):
                 self.set_active_library_path(selected)
 
     def prepopulate_user_library_path(self):
+        if self.library_dir_var.get().strip():
+            return
         resolved_library_path = gui_theme.USER_LIBRARY_PATH
 
         self.set_active_library_path(resolved_library_path, check_safety=False)

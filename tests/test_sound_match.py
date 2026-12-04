@@ -2646,7 +2646,7 @@ class ListeningWindowTests(SoundMatchFixture):
         selected = tree.get_children()[30]
         tree.selection_set(selected)
         chosen = window.paths[selected]
-        click_time = 1000
+        click_time = (int(time.monotonic() * 1000) + 1000) & 0xffffffff
         for column in tree["columns"]:
             with self.subTest(column=column):
                 row = tree.get_children()[0]

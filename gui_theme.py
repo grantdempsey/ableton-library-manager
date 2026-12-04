@@ -382,7 +382,11 @@ def center_window(window, anchor):
 
 def keep_table_visible(window, tree, minimum_height=80):
     """Reserve usable table space when native font metrics or review details grow."""
+    pending = None
+
     def fit(_event=None):
+        nonlocal pending
+        pending = None
         minimum_width, current_minimum = window.minsize()
         needed = max(
             window.winfo_height() - tree.winfo_height() + minimum_height,
@@ -393,10 +397,24 @@ def keep_table_visible(window, tree, minimum_height=80):
             minimum_width = max(minimum_width, min(
                 window.winfo_width() + 80, window.winfo_screenwidth() - 60,
             ))
-        window.minsize(minimum_width, max(current_minimum, min(needed, height_limit)))
+        minimum = (minimum_width, max(current_minimum, min(needed, height_limit)))
+        if minimum != window.minsize():
+            window.minsize(*minimum)
+
+    def schedule(_event):
+        nonlocal pending
+        if pending is None:
+            pending = window.after_idle(fit)
+
+    def cancel(event):
+        nonlocal pending
+        if event.widget is window and pending is not None:
+            window.after_cancel(pending)
+            pending = None
 
     window.update_idletasks()
-    tree.bind("<Configure>", fit, add="+")
+    window.bind("<Configure>", schedule, add="+")
+    window.bind("<Destroy>", cancel, add="+")
     fit()
 
 

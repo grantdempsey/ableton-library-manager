@@ -1460,7 +1460,8 @@ class FavoriteSuggestionTests(unittest.TestCase):
                                      f"header {original.label.master.winfo_height()}/"
                                      f"{original.label.master.winfo_reqheight()}, "
                                      f"table {tree.winfo_height()}/{tree.winfo_reqheight()}, "
-                                     f"window {review.winfo_height()}/{review.winfo_reqheight()}")
+                                     f"window {review.winfo_height()}/{review.winfo_reqheight()}, "
+                                     f"minimum {review.minsize()}")
                     self.assertGreaterEqual(duration_label.winfo_width(), duration_label.winfo_reqwidth())
                     self.assertGreaterEqual(duration_label.winfo_height(), duration_label.winfo_reqheight())
                     self.assertGreaterEqual(duration_button.winfo_width(), duration_button.winfo_reqwidth())

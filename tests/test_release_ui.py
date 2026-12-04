@@ -720,6 +720,7 @@ class ReleaseUiTests(unittest.TestCase):
         self.assertTrue(source.exists())
         self.assertEqual(1, len(panel.nested_repair_suggestions))
         self.assertEqual("normal", panel.repair_nested_btn.cget("state"))
+        panel.prepopulate_user_library_path()
         self.assertIn("Folder repair failed", panel.progress_text_var.get())
 
     def test_organize_tool_buttons_follow_job_lifetime(self):

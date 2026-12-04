@@ -65,6 +65,17 @@ supplies identical fingerprints for both aliases. A new short-screen regression
 and seven related layout/navigation checks passed locally. The preceding full
 local run passed 1,564 tests with six skips; final-revision CI remains required.
 
+Source `9ae7537` passed all 1,565 local tests (six skips). Its native Mac
+checks still found an undersized original-sound preview, a repair action just
+below the viewport, and a first synthetic heading click that did not sort.
+Follow-up fitting is coalesced after all child geometry settles, repair
+expansion scrolls its actions into view, and synthetic clicks use fresh
+monotonic timestamps. A delayed initial library-path fill is also prevented
+from clearing a later repair failure or replacing an already chosen path.
+Six focused checks passed locally, and the themed folder-review window was
+visually checked at its actual minimum size with disposable sounds; no
+personal-library window was changed. These are not substitutes for green CI.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence
