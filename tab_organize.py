@@ -627,7 +627,8 @@ class OrganizeTab(ttk.Frame):
                 button.pack_forget()
             self.plan_summary_label.pack_forget()
             self.scan_nested_btn.focus_set()
-        self._organize_canvas.configure(scrollregion=self._organize_canvas.bbox("all"))
+        self.update_idletasks()
+        self._resize_workspace()
 
     def _settings_snapshot(self):
         library = self.library_dir_var.get().strip()

@@ -384,12 +384,16 @@ def keep_table_visible(window, tree, minimum_height=80):
     """Reserve usable table space when native font metrics or review details grow."""
     def fit(_event=None):
         minimum_width, current_minimum = window.minsize()
-        needed = min(
+        needed = max(
             window.winfo_height() - tree.winfo_height() + minimum_height,
-            window.winfo_screenheight() - 60,
+            window.winfo_reqheight() - tree.winfo_reqheight() + minimum_height,
         )
-        if needed > current_minimum:
-            window.minsize(minimum_width, needed)
+        height_limit = window.winfo_screenheight() - 60
+        if needed > height_limit:
+            minimum_width = max(minimum_width, min(
+                window.winfo_width() + 80, window.winfo_screenwidth() - 60,
+            ))
+        window.minsize(minimum_width, max(current_minimum, min(needed, height_limit)))
 
     window.update_idletasks()
     tree.bind("<Configure>", fit, add="+")

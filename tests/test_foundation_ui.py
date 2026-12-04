@@ -6854,6 +6854,32 @@ class FoundationUiTests(unittest.TestCase):
         self.assertEqual(640, root.minsize()[0])
         self.assertLessEqual(root.minsize()[1], root.winfo_screenheight() - 60)
 
+    def test_review_widens_before_clipping_controls_on_short_screens(self):
+        root = self.create_root()
+        root.geometry("640x400")
+        root.minsize(640, 400)
+        details = tk.Frame(root, height=300)
+        details.pack(side="bottom", fill="x")
+        instructions = tk.Label(
+            root, text="Listen and review the marked sounds before moving them. " * 20,
+            wraplength=640, font=("Segoe UI", 9),
+        )
+        instructions.pack(fill="x")
+        instructions.bind(
+            "<Configure>", lambda event: instructions.configure(wraplength=event.width),
+        )
+        tree = ttk.Treeview(root)
+        tree.pack(fill="both", expand=True)
+        root.update()
+        screen_height = details.winfo_reqheight() + instructions.winfo_reqheight() + 120
+        with mock.patch.object(root, "winfo_screenheight", return_value=screen_height), \
+                mock.patch.object(root, "winfo_screenwidth", return_value=1400):
+            gui_theme.keep_table_visible(root, tree)
+            root.update()
+        self.assertGreater(root.winfo_width(), 640)
+        self.assertGreaterEqual(tree.winfo_height(), 80)
+        self.assertGreaterEqual(instructions.winfo_height(), instructions.winfo_reqheight())
+
     def test_shared_polish_keeps_controls_visible_at_minimum_size(self):
         path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "AbletonLibraryManager.pyw")
         loader = importlib.machinery.SourceFileLoader("polish_app", path)

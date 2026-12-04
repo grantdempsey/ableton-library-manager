@@ -2640,6 +2640,7 @@ class ListeningWindowTests(SoundMatchFixture):
         window.set_running(True)
         window.show_review(summary)
         self.wait(window, lambda: not window.running)
+        window.focus_force()
         self.tk.update()
         tree = window.tree
         selected = tree.get_children()[30]
@@ -2668,7 +2669,11 @@ class ListeningWindowTests(SoundMatchFixture):
                     self.assertFalse(window.checked_paths)
                     self.assertEqual((selected,), tree.selection())
                     self.assertEqual([chosen], window.selected_paths())
-                    self.assertTrue(tree.heading(column, "text").endswith("v" if reverse else "^"))
+                    self.assertTrue(
+                        tree.heading(column, "text").endswith("v" if reverse else "^"),
+                        f"Heading {tree.heading(column, 'text')!r}; reverse={reverse}; "
+                        f"focus={window.focus_displayof()}",
+                    )
                     self.assertIn("Sorted by", window.status.get())
                     self.assertEqual(0.0, tree.yview()[0])
                     if column == "now":

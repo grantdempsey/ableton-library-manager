@@ -317,6 +317,8 @@ class AudioCategoryTests(unittest.TestCase):
         self.addCleanup(os.remove, str(uncertain))
         self.addCleanup(lambda: os.remove(str(clear)) if clear.exists() else None)
         self.by_path[str(uncertain)] = (self.vectors[0] + self.vectors[1]) / np.sqrt(2)
+        self.by_path[str(uncertain)[4:]] = self.by_path[str(uncertain)]
+        self.by_path[str(clear)[4:]] = self.by_path[str(clear)]
 
         worker = self.run_sort(preview=False, copy=False)
 

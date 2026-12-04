@@ -141,6 +141,7 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
         app.tab_notebook.select(0)
         app.update()
         app.tab_notebook.focus_set()
+        app.update()
         app.tab_notebook.event_generate("<Tab>")
         app.update()
         with mock.patch("tab_cover.open_guide") as guide:
@@ -811,7 +812,13 @@ class WindowsReleaseAcceptanceTests(unittest.TestCase):
                     self.assertTrue(control.winfo_ismapped())
                     self.assert_inside(control, panel._organize_canvas)
                     self.assertGreaterEqual(control.winfo_width(), control.winfo_reqwidth())
-                    self.assertGreaterEqual(control.winfo_height(), control.winfo_reqheight())
+                    self.assertGreaterEqual(
+                        control.winfo_height(), control.winfo_reqheight(),
+                        f"{control.cget('text')}: parent "
+                        f"{control.master.winfo_height()}/{control.master.winfo_reqheight()}, "
+                        f"content {panel._organize_content.winfo_height()}/"
+                        f"{panel._organize_content.winfo_reqheight()}",
+                    )
                 self.assertFalse(panel.btn_execute.winfo_ismapped())
         self.assertEqual([], self.callbacks)
 

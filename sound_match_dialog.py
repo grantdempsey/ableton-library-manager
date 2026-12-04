@@ -1255,10 +1255,8 @@ class ListeningWindow(_SoundTableWindow):
             self.workspace_switch.pack(side="left")
         intro = tk.Label(
             self,
-            text=("Listen for repeated attacks or a single fading hit, without using filenames. "
-                 "These are audio suggestions; saving also checks Live tag files. Sustained, ambiguous, silent and "
-                 "over-32-second sounds are left alone. Review before saving explicit Live "
-                 "Type tags; moving files is optional. No audio leaves this computer."
+            text=("Suggestions use audio, not filenames. Sustained, ambiguous, silent and "
+                 "over-32-second sounds stay unchanged. No audio leaves this computer."
                  if type_review else
                  "Review the selected sounds. Right-click to edit Live tags; Move samples "
                  "previews suggested destinations. Nothing changes until you approve."
@@ -1301,10 +1299,10 @@ class ListeningWindow(_SoundTableWindow):
         )
         self.help = tk.Label(
             self,
-            text=("Check sounds for batch changes; click a sound to listen and see its waveform. "
-                 "Tag only saves the checked Type tags without moving files. "
-                 "Tag and move also reviews destinations. Organize respects explicit Type tags "
-                 "over filename guesses. Live catalog includes automatic tags. Click a column title to sort."
+            text=("Click a sound to listen; check sounds to change. Tag only saves Live Type tags "
+                 "without moving files; Tag and move also previews destinations. Saving checks Live tag files. "
+                 "Organize follows explicit Type tags; Live catalog includes automatic tags. "
+                 "Click column titles to sort."
                  if type_review else
                  "Right-click to edit Live tags without moving files; then Organize to use your choices. "
                  "Move samples reviews suggested destinations. Find similar uses the first selected sound. "

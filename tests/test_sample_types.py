@@ -723,6 +723,9 @@ class SampleTypeTests(unittest.TestCase):
             self.assertIn("1 will only receive tags", review.status.get())
             review.apply_button.invoke()
             wait(lambda: not window.running)
+            wait(lambda: not window._library_monitor.pending
+                 and window._library_monitor.thread is None
+                 and library_jobs.coordinator.active_label is None)
             self.assertTrue(shot.is_file())
             self.assertIn("Type|One Shot", ableton_tags.sample_tags(str(shot)))
             self.assertNotIn(str(shot), window.paths.values())

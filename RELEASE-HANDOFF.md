@@ -48,6 +48,23 @@ their widgets before sending virtual events, and popup-centering tests must
 keep their owners on the runner's display when asserting an unclamped center.
 The tag remains uncreated until current-revision validation passes.
 
+The `6486d47` Apple Silicon source run still found incomplete batch-dialog
+startup waits, a background reconciliation race in the tag-and-move fixture,
+and native minimum-layout/heading-click failures. Follow-up validation
+reserves requested non-table space as well as visible table rows, refreshes
+the embedded repair workspace after expanding it, and records native layout
+measurements on assertion failures. The isolated playback stop test also
+reported a bounded "still stopping" error on this runner; this is not a
+successful playback result and remains subject to current-revision checks.
+The same revision's Windows jobs found short-screen/high-scaling layout
+failures, and Python 3.11 exercised the ordinary-path alias in an extended-path
+fingerprint fixture. The review fit helper now widens a cramped window within
+screen bounds before clipping rows; Loop / One Shot instructions are shorter
+without dropping its safety or privacy information. The extended-path fixture
+supplies identical fingerprints for both aliases. A new short-screen regression
+and seven related layout/navigation checks passed locally. The preceding full
+local run passed 1,564 tests with six skips; final-revision CI remains required.
+
 ## Historical rc.10 local release preparation — December 3, 2026
 
 The earlier local version was **2.2.0-rc.10**. This section records evidence

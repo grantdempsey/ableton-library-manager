@@ -1926,6 +1926,7 @@ class LibraryInspectorTests(unittest.TestCase):
         return self.tab._live_batch_dialog
 
     def wait_for_batch(self, dialog):
+        self.root.update()
         deadline = time.monotonic() + 4
         while dialog.busy and time.monotonic() < deadline:
             self.root.update()

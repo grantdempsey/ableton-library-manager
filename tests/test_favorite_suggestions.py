@@ -1455,7 +1455,12 @@ class FavoriteSuggestionTests(unittest.TestCase):
                     canvas = original.waveform.canvas
                     self.assertEqual((canvas.winfo_width(), canvas.winfo_height(), canvas.winfo_rootx()),
                                      (selected_canvas.winfo_width(), selected_canvas.winfo_height(),
-                                      selected_canvas.winfo_rootx()))
+                                      selected_canvas.winfo_rootx()),
+                                     f"Original {original.winfo_height()}/{original.winfo_reqheight()}, "
+                                     f"header {original.label.master.winfo_height()}/"
+                                     f"{original.label.master.winfo_reqheight()}, "
+                                     f"table {tree.winfo_height()}/{tree.winfo_reqheight()}, "
+                                     f"window {review.winfo_height()}/{review.winfo_reqheight()}")
                     self.assertGreaterEqual(duration_label.winfo_width(), duration_label.winfo_reqwidth())
                     self.assertGreaterEqual(duration_label.winfo_height(), duration_label.winfo_reqheight())
                     self.assertGreaterEqual(duration_button.winfo_width(), duration_button.winfo_reqwidth())
