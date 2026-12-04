@@ -9,6 +9,139 @@ The historical entries below may describe defects that have since been fixed,
 features or data behavior that have since changed, and test results for
 superseded candidates. Do not rely on them for release decisions.
 
+## UI review follow-up — December 1, 2026
+
+Independent reviews found an ambiguous selection affordance in repeated-folder
+repair, a stale Serum import instruction, misleading tag-conflict wording, and
+outdated Home/Rules help. These were corrected; selected and all-file repair
+remain distinct, explicitly confirmed actions. Repair runs off the UI thread
+and stops safely after the current file. Normal Organize skips existing
+repeated paths at that point; the later integration in the handoff changes this
+while retaining repair for its broader scan. Source-level workflow
+tests exercise selection across pages, cancellation and partial results,
+ownership during a stop, and a real repair using disposable files. See
+[RELEASE-HANDOFF.md](RELEASE-HANDOFF.md)
+for the limits of the Windows visual inspection and outstanding acceptance.
+
+## Current-tree release-readiness pass — December 1, 2026
+
+**Recommendation: hold publication.** Follow-up work corrected stale
+documentation and fixed the window title's misleading fallback for missing
+or invalid packaged build identity. No commit, push, tag, release, or
+personal-library write was made.
+
+Three bounded subagent audits covered transfer recovery, UI workflows, and
+packaging. The transfer audit found that validation could strand a prepared
+journal and that a byte-identical replacement destination could be mistaken for
+the committed file; regression tests and conservative recovery fixes were
+added. The packaging audit found cached models were accepted by size alone;
+build and bundle verification now check the pinned SHA-256. The workflow audit
+reported no significant findings in its reviewed scope. These audits are not an
+exhaustive safety certification.
+
+Unexpected callback errors now display a themed notice and write a local,
+content-free diagnostic when possible. A fault-injection Windows package
+showed it at minimum main-window size; nested ownership, repeated failures, and
+failure to save diagnostics have focused tests. The latest full source suite
+passed **1,524 tests (six skipped)**; bundled-code tests passed **1,360 tests
+(six skipped)** plus one isolated layout test. Existing Tk teardown warnings
+remain. See [RELEASE-HANDOFF.md](RELEASE-HANDOFF.md) for the current build and
+remaining validation.
+
+The latest follow-up rebuilt the current dirty source and passed **1,517 source
+tests (six skipped)** and **1,354 bundled-code tests (six skipped)** plus one
+isolated layout test. Native Windows startup, resize, responsiveness, legacy
+profile preservation and close passed on disposable original and extracted
+copies. The temporary archive's 105 extracted files matched the original hashes.
+Missing and malformed packaged identity both showed the correct title in native
+console-free copies. The candidate, source and executable hashes, validation
+limits, and existing warnings are recorded in [RELEASE-HANDOFF.md](RELEASE-HANDOFF.md).
+The older validation figures below are historical.
+
+The follow-up build-identity regression reproduced the old "Development source"
+fallback before the fix; the focused build-identity suite passed afterward
+(7 tests). The clutter safety suite passed 115 tests with one skipped. Pylance
+reported no syntax errors in the changed Python files, and the 22-test Windows
+source acceptance module passed. The full-suite and bundle
+results below predate this production change and do not validate the final tree.
+The attempted pytest command could not run because pytest is not installed;
+the existing unittest runner was used instead.
+
+The latest standalone macOS workflow found during this audit succeeded for both
+Apple Silicon and Intel on revision `50ef2b5c92f22dda8d377ea0e18d7ac42a503076`.
+That historical run does not cover this dirty working tree. This Windows
+environment cannot run the native macOS package smoke; current-revision macOS
+acceptance remains open.
+
+### Validation completed
+
+- The full disposable-profile source suite passed: **1,516 tests, 6 skipped**
+  in 313.6 seconds. One import workflow exceeded the 180-second diagnostic
+  heartbeat but completed successfully; the overall run remained under the
+  20-minute Windows CI limit.
+- The packaged-code verifier passed **1,354 tests, 6 skipped**, plus one
+  separate minimum-layout test. It exercised 47 embedded production modules.
+  Fixtures used host Tcl/Tk, not the package's native runtime; this is not
+  native executable startup or interaction acceptance.
+- At verification time, the 106-file Windows test copy matched its build
+  output by file inventory and SHA-256, and the private/runtime filename check
+  found no matches. That local artifact identifies source
+  `4245cba41f746d0f11720ca982f7fa50ae029fe3db15b137fb99ec7ac31788fe`,
+  based on `40e41f4d2268e6328ca2f0fb2bdb035dffa9caf8`, with
+  `git_dirty=true`. It is not a clean release artifact; subsequent source and
+  documentation edits mean the exact source identity must be rebuilt.
+- The same dirty Windows test copy passed native fresh- and legacy-profile
+  startup, responsiveness, resize, profile preservation, and graceful-close
+  smoke. Its executable SHA-256 is
+  `cc63fd36ca603d57cd9c83f218f96d4414b4f578e12e89b242433ee12b13401e`.
+  This did not test page navigation, import/organize workflows, Live, or
+  high-DPI/secondary-monitor behavior.
+- `git diff --check` and Python compilation of the touched files pass.
+- The first test run exposed an outdated fake Organize panel, stale dialog-title
+  expectation, and Tk scaling tests that left the scale at 2.0. Their fixtures
+  are corrected; the complete 166-test UI module now passes. No production
+  behavior change was needed.
+
+The bundled verifier still emits Tk `after` callback / `_notice_new_work`
+errors while test roots are being destroyed. Existing handoff notes describe
+these fixture teardown notices. They do not fail the suite, but do not count
+them as native shutdown acceptance.
+
+### Release gates still open
+
+1. **Clean, reviewable source:** the current `release/v2.2.0-rc.9` worktree has
+   extensive tracked edits and untracked source, tests, and documentation. Do
+   not publish the dirty-tree build. Review the intended file set, create the
+   authorized clean source revision, then rebuild from that exact revision.
+2. **Platform acceptance:** the local dirty Windows test copy has basic native
+   startup/resize/close evidence above, but no packaged page navigation or
+   import/organize workflow acceptance. There is no current macOS Apple Silicon
+   or Intel build/smoke run, or high-DPI/secondary-monitor acceptance. Bundled
+   tests used host Tcl/Tk.
+3. **Live / third-party acceptance:** the disposable Live tag round trip is
+   still partial; rename and remaining checks are unverified. Serum resource
+   loading and XO acceptance inside their target applications also remain
+   open. Keep these labeled unverified.
+4. **Distribution trust:** binaries remain unsigned and macOS is not notarized.
+   Treat any build as an unsigned test prerelease unless trusted signing and
+   download acceptance are completed.
+5. **CI gate:** Windows and macOS workflows now also trigger for pull requests
+   targeting `main`. Those GitHub checks have not run for this dirty worktree;
+   require both platform workflows to pass on the exact release revision and
+   retain their evidence before publication.
+6. **Artifact:** no final archive/checksum for this working tree was produced.
+   Rebuild cleanly, inspect the archive and private-state exclusions, verify
+   checksums, and smoke-test the extracted download before release.
+7. **Copy review:** this pass clarified one optional-preview instruction but did
+   not review every in-app string for ambiguity. Complete that wording review
+   against the final UI before publication. In particular, review terse
+   "completed moves can be undone" wording against cases where changed or
+   occupied destinations require attention.
+
+The published rc.9 assets remain separate from this working tree. Full
+Ableton-tagging parity is still out of scope for that candidate and must remain
+plainly disclosed.
+
 ## Remediation status and macOS gate
 
 The user authorized the full remediation, then made macOS a priority. The current
@@ -259,7 +392,7 @@ macOS validation have not been performed.
 | A7 | Unverified controls removed; remaining flags checked against official documentation and gated by platform. Exact threshold spelling/range tested. Unknown/legacy content preserved. Per-version Live behavior acceptance remains open. |
 | A8 | Real clean candidate built and checked for runtime/private state; existing used output remains untouched. Final publication/archive review remains required. |
 | A9 | Non-destructive isolated builder, pinned tool, own-directory launcher and matching development identity verified. Actual Windows build and isolated fresh/legacy startup smoke passed; packaged workflows remain open. |
-| A10 | Duplicate moves retain audio recovery and prior metadata with durable undo records before removal. Undo restores both originals; changed destination audio, Live tags or personal app tags cause refusal rather than overwrite. Recovery files consume disk until deliberately removed. |
+| A10 | Duplicate moves retain audio recovery and prior metadata with durable undo records before removal. Undo restores both originals; changed destination audio, Live keyword tags, Collection membership or legacy personal app rows cause refusal rather than overwrite. Recovery files consume disk until deliberately removed. |
 | A11 | Direct edit plans capture sample fingerprints and reject a replaced sample. |
 | A12 | Operation input discards old generated category/name tags before regenerating them. |
 | A13 | Watcher refresh advances the dropdown revision; regression passes. |
@@ -599,9 +732,8 @@ These are source-supported risks, **not reproduced failures** in this audit:
   workers in the same way. [Library workers](tab_tags.py:1496) call Tk scheduling
   directly. Verify cancel/close during indexing and prevent callbacks after
   destruction; do not assert shutdown recovery based only on sorter tests.
-- **Catalog callback cleanup:** [catalog polling](live_catalog_dialog.py:327)
-  and [filter polling](live_catalog_dialog.py:453) need explicit close-while-busy
-  coverage. Uncancelled polling is not by itself proof of a crash.
+- **Catalog callback cleanup:** resolved by removal; the unreachable catalog
+  viewer (`live_catalog_dialog.py`) and its polling were deleted.
 
 Reproduce the exact failure before selecting a fix where practical. None of
 these risks justifies broad exception suppression.
@@ -622,8 +754,9 @@ these risks justifies broad exception suppression.
 - Modern rule approval rechecks current evidence and enforces the new floor.
 - XO manual-tag routing is opt-in. Read-only catalog browsing is kept apart from
   editable-library operations.
-- Visible app-only tagging was removed without deleting saved data, favorites or
-  explicit routing overrides.
+- Visible app-only tagging was removed without deleting legacy saved rows or
+  explicit routing overrides. Favorites now reflect Live's red Favorites
+  Collection; old app-only favorite rows are retained but dormant.
 
 The UI reviewer initially reported unreachable app-only controls as a defect.
 That finding was excluded: hiding those controls is the user's explicit

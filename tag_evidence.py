@@ -1,4 +1,4 @@
-"""Conservative, exact manual Live sound-type evidence; never a routing command."""
+"""Conservative, exact manual Live sound-type evidence for routing and review."""
 from dataclasses import dataclass
 import os
 import re
@@ -61,19 +61,13 @@ class ManualTagEvidence:
     one_shot_eligible: bool = True
 
 
-@dataclass(frozen=True)
-class ManualKeyEvidence:
-    key: str | None
-    assignments: tuple[str, ...]
-    ambiguous: bool
-
-
 _PITCHES = {
     "c": "C", "c#": "C#", "db": "C#", "d": "D", "d#": "D#", "eb": "D#",
     "e": "E", "fb": "E", "e#": "F", "f": "F", "f#": "F#", "gb": "F#",
     "g": "G", "g#": "G#", "ab": "G#", "a": "A", "a#": "A#", "bb": "A#",
     "b": "B", "cb": "B", "b#": "C",
 }
+PITCHES = _PITCHES
 
 
 def key_identity(value):
@@ -86,40 +80,6 @@ def key_identity(value):
     if root not in _PITCHES or mode is None:
         return None
     return _PITCHES[root] + ("MIN" if mode in {"minor", "min", "m"} else "MAJ")
-
-
-def interpret_manual_key(tags):
-    """Live's Key root and mode are separate tags; both must be unambiguous."""
-    roots, modes, assignments = set(), set(), []
-    for tag in sorted(set(tags)):
-        parts = tag.split("|")
-        if len(parts) != 2 or parts[0].casefold() != "key":
-            continue
-        value = parts[1].casefold().replace("\u266f", "#").replace("\u266d", "b")
-        if value in _PITCHES:
-            roots.add(_PITCHES[value])
-        elif value in {"major", "minor"}:
-            modes.add("MAJ" if value == "major" else "MIN")
-        else:
-            continue
-        assignments.append(tag)
-    ambiguous = len(roots) > 1 or len(modes) > 1
-    key = next(iter(roots)) + next(iter(modes)) if len(roots) == len(modes) == 1 else None
-    return ManualKeyEvidence(key, tuple(assignments), ambiguous)
-
-
-def describe_loop_tag_audit(audit):
-    return (
-        f"Manual tag audit: {audit['manual_loops']:,} tagged loops "
-        f"({audit['tag_only_loops']:,} without filename hints); "
-        f"{audit['role_conflicts']:,} role conflicts.\n"
-        f"Loop keys: {audit['complete_keys']:,} complete, "
-        f"{audit['ambiguous_keys']:,} ambiguous, {audit['incomplete_keys']:,} incomplete; "
-        f"{audit['key_conflicts']:,} filename disagreements, "
-        f"{audit['keys_missing_from_filenames']:,} missing filename keys.\n"
-        "Tag evidence is review-only. Layout coverage below uses executable filename routing, "
-        "not tag-only loop/key assignments. No routing, filenames or tags are changed."
-    )
 
 
 def interpret_manual_tags(tags):
@@ -180,6 +140,86 @@ def suggested_folder(sound_type):
     return one_shot_folder(TYPE_TO_FOLDER[sound_type])
 
 
+def planned_sound_types(folder, library_root):
+    """Sound types a standard one-shot folder stands for; None for custom or catch-all folders."""
+    try:
+        relative = os.path.relpath(folder, library_root)
+    except ValueError:
+        return None
+    parts = [part.casefold() for part in re.split(r"[/\\]", relative)]
+    if len(parts) < 3 or parts[:2] != ["samples", "one-shots"]:
+        return None
+    types = frozenset(
+        sound_type for sound_type, name in TYPE_TO_FOLDER.items() if name.casefold() == parts[2]
+    )
+    return types or None
+
+
+def tag_disagreement(manual, planned_types, plan_is_loop):
+    """Return the kind of clear disagreement between manual Live tags and the plan."""
+    if not manual.assignments or not manual.one_shot_eligible:
+        return None
+    if plan_is_loop and any(tag.casefold() == "type|one shot" for tag in manual.assignments):
+        return "one_shot"
+    if manual.is_loop:
+        return None if plan_is_loop else "loop"
+    if plan_is_loop or not manual.alternatives or planned_types is None:
+        return None
+    return None if planned_types & set(manual.alternatives) else "type"
+
+
+# The Live tag that says the same thing as a standard one-shot folder; only unambiguous folders.
+TYPE_TO_LIVE_TAG = {
+    "Kicks": "Drums|Kick", "Snares": "Drums|Snare", "Claps": "Drums|Clap",
+    "Hi-Hats": "Drums|Hihat", "Cymbals": "Drums|Cymbal", "Toms": "Drums|Tom",
+    "Percussion": "Drums|Percussion", "808 & Sub Bass": "Sounds|Bass|808 Bass",
+    "Bass": "Sounds|Bass", "Keys & Piano": "Sounds|Piano & Keys",
+    "Guitar & Bass Guitar": "Sounds|Guitar & Plucked", "Strings & Orchestral": "Sounds|Strings",
+    "Bells & Mallets": "Sounds|Mallets", "Vocals": "Sounds|Voice",
+    "Foley": "Sounds|Ambience & FX|Field & Foley",
+    "Ambience & Textures": "Sounds|Ambience & FX|Atmosphere",
+    "FX & Transitions": "Sounds|Ambience & FX|Sound FX",
+}
+
+
+def folder_live_tag(paths, library_root):
+    """(folder, Live tag) when every path sits in the same standard one-shot type folder."""
+    from sorter_engine import AUDIO_EXTS
+    folders = set()
+    for path in paths:
+        if os.path.splitext(path)[1].lower() not in AUDIO_EXTS:
+            return None
+        try:
+            parts = os.path.relpath(os.path.dirname(path), library_root).split(os.sep)
+        except ValueError:
+            return None
+        folders.add(os.path.join(*parts[:3]))
+    if len(folders) != 1:
+        return None
+    folder = folders.pop()
+    types = planned_sound_types(os.path.join(library_root, folder), library_root)
+    if not types or len(types) != 1:
+        return None
+    tag = TYPE_TO_LIVE_TAG.get(next(iter(types)))
+    return (folder, tag) if tag else None
+
+
+def tag_hold_record(source, manual, kind, planned_folder, library_root, *, in_place=False):
+    try:
+        planned = os.path.relpath(planned_folder, library_root)
+    except ValueError:
+        planned = planned_folder
+    return {
+        "source": source, "reason": "tags_disagree", "kind": kind, "in_place": bool(in_place),
+        "live_tags": list(manual.assignments),
+        "live_says": (
+            "Loop" if kind == "loop" else "One-shot" if kind == "one_shot"
+            else " or ".join(manual.alternatives)
+        ),
+        "planned_folder": planned,
+    }
+
+
 def describe_preview_evidence(record):
     proposal = record.get("tag_suggestion")
     if not proposal:
@@ -190,36 +230,3 @@ def describe_preview_evidence(record):
         f"{proposal['status']}. Evidence: {', '.join(proposal['assignments'])}. "
         "Review only; the normal routing plan is unchanged."
     )
-
-
-def describe_library_evidence(path, library_root, tags):
-    evidence = interpret_manual_tags(tags)
-    if not evidence.assignments:
-        return (
-            "No folder advice available for this sound.\n\n"
-            "Its saved manual Live tags do not identify a supported sound type. "
-            "This is normal for sounds without manual tags. Genres, Character and "
-            "the manager's generated search tags do not determine a destination.\n\n"
-            "Your existing sorting rules still apply. No files, tags or rules are changed."
-        )
-    lines = ["Evidence: " + ", ".join(evidence.assignments)]
-    from sorter_engine import AUDIO_EXTS
-    if os.path.splitext(path)[1].lower() not in AUDIO_EXTS:
-        lines.append("Non-audio item: no audio one-shot destination recommended.")
-    elif not evidence.one_shot_eligible:
-        lines.append("Manual kit, multisample or impulse-response role: no one-shot destination recommended.")
-    elif not evidence.alternatives:
-        lines.append("Manual role only: no sound type inferred.")
-    elif not evidence.sound_type:
-        lines.append("Conflicting sound types: " + ", ".join(evidence.alternatives))
-    elif evidence.is_loop:
-        lines.append("Manual loop assignment: no one-shot destination recommended.")
-    else:
-        destination = os.path.normpath(os.path.join(library_root, *suggested_folder(evidence.sound_type)))
-        lines.append("Suggested folder: " + os.path.relpath(destination, library_root))
-        lines.append(
-            "Already in the suggested folder." if os.path.normcase(os.path.dirname(path)) == os.path.normcase(destination)
-            else "Folder differs; review in Organize. Existing rules and protected folders still apply."
-        )
-    lines.append("Review only: no files, tags, or rules are changed.")
-    return "\n\n".join(lines)

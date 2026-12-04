@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import ableton_tags
 import sorter_engine
 
 
@@ -16,6 +17,12 @@ class IndexReconciliationTests(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+        labels_patcher = mock.patch.object(
+            ableton_tags, "read_live_collection_labels",
+            return_value={ableton_tags.RED_COLLECTION_ID: "Favorites"},
+        )
+        labels_patcher.start()
+        self.addCleanup(labels_patcher.stop)
         self.library = os.path.join(self.temp_dir.name, "Library_100%")
         os.makedirs(self.library)
 
@@ -24,6 +31,10 @@ class IndexReconciliationTests(unittest.TestCase):
         path = os.path.join(directory, filename)
         with open(path, "wb") as handle:
             handle.write(b"sound")
+        if "favorite" in tags:
+            ableton_tags.prepare_collection_edit(
+                [path], ableton_tags.RED_COLLECTION_ID,
+            ).commit()
         sorter_engine.index_asset(path, directory, "test", 1.0, tags)
         return path
 
@@ -42,10 +53,12 @@ class IndexReconciliationTests(unittest.TestCase):
         ])
         self.assertIsNone(sorter_engine.get_indexed_asset(deleted))
         self.assertEqual([], sorter_engine.get_asset_tags(deleted))
-        self.assertEqual(["favorite"], sorter_engine.get_asset_tags(kept))
+        self.assertEqual(
+            ["collection:Favorites", "favorite"], sorter_engine.get_asset_tags(kept)
+        )
         self.assertIsNotNone(sorter_engine.get_indexed_asset(outside))
         self.assertEqual(
-            [("favorite", 1)],
+            [("collection:Favorites", 1), ("favorite", 1)],
             sorter_engine.list_indexed_tags(self.library)
         )
 
@@ -63,6 +76,13 @@ class IndexReconciliationTests(unittest.TestCase):
             self.assertEqual(0, sorter_engine.index_existing_library(self.library))
         self.assertIsNotNone(sorter_engine.get_indexed_asset(path))
         self.assertEqual(["favorite"], sorter_engine.get_asset_tags(path))
+
+    def test_rescan_matches_excluded_folder_names_without_case(self):
+        directory = os.path.join(self.library, "Straße")
+        path = self.index_file(directory, "kept.wav", ["favorite"])
+        with mock.patch.object(sorter_engine, "IGNORED_DIRECTORIES", ["STRASSE"]):
+            self.assertEqual(0, sorter_engine.index_existing_library(self.library))
+        self.assertIsNotNone(sorter_engine.get_indexed_asset(path))
 
     def test_inaccessible_file_reports_error_and_preserves_records(self):
         path = self.index_file(self.library, "kept.wav", ["favorite"])

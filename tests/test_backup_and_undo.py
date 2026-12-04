@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -33,6 +34,59 @@ class BackupAndUndoTests(unittest.TestCase):
                 json.dump({"v": version}, f)
             sorter_engine.backup_config()
         self.assertLessEqual(len(sorter_engine.list_config_backups()), sorter_engine.CONFIG_BACKUP_LIMIT)
+
+    def test_history_read_does_not_block_undo_log_replacement_on_windows(self):
+        os.makedirs(sorter_engine.MOVE_LOG_DIR)
+        path = os.path.join(sorter_engine.MOVE_LOG_DIR, "moves_test.jsonl")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write('{"undo_complete": false}\n')
+        entered, release, writer_started, writer_done = (threading.Event() for _ in range(4))
+        errors, summaries = [], []
+        parse = json.loads
+
+        def delayed_parse(line):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Timed out waiting for the history reader")
+            return parse(line)
+
+        def read():
+            try:
+                summaries.append(sorter_engine.describe_move_log(path))
+            except Exception as error:
+                errors.append(error)
+
+        def write():
+            writer_started.set()
+            try:
+                sorter_engine._save_move_records(path, [{"undo_complete": True}])
+            except Exception as error:
+                errors.append(error)
+            finally:
+                writer_done.set()
+
+        reader = threading.Thread(target=read)
+        writer = threading.Thread(target=write)
+        try:
+            with mock.patch.object(sorter_engine.json, "loads", side_effect=delayed_parse):
+                reader.start()
+                self.assertTrue(entered.wait(5))
+                writer.start()
+                self.assertTrue(writer_started.wait(5))
+                self.assertFalse(writer_done.wait(0.2))
+                release.set()
+                reader.join(5)
+                writer.join(5)
+        finally:
+            release.set()
+            reader.join(5)
+            if writer.ident is not None:
+                writer.join(5)
+        self.assertFalse(reader.is_alive())
+        self.assertFalse(writer.is_alive())
+        self.assertEqual([], errors)
+        self.assertEqual(1, summaries[0][0])
+        self.assertEqual(0, sorter_engine.describe_move_log(path)[0])
 
     def test_missing_default_rules_ignores_style_and_finds_removed(self):
         saved = dict(sorter_engine.DRUM_KEYWORDS)
@@ -106,9 +160,13 @@ class BackupAndUndoTests(unittest.TestCase):
                 "source": src, "destination": dst,
                 "destination_identity": sorter_engine._file_identity(dst),
             }) + "\n")
+        progress = []
         with mock.patch.object(sorter_engine, "ASSET_INDEX_FILE", os.path.join(root, "none.db"), create=True):
-            result = sorter_engine.undo_move_log(log)
+            result = sorter_engine.undo_move_log(
+                log, progress=lambda done, total: progress.append((done, total))
+            )
         self.assertEqual(result["restored"], 1)
+        self.assertEqual(progress, [(1, 1)])
         self.assertTrue(os.path.exists(src))
         self.assertFalse(os.path.exists(dst))
 

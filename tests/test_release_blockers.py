@@ -13,6 +13,7 @@ import zipfile
 
 import ableton_tags
 import gui_theme
+import library_jobs
 import live_tag_sync
 import sorter_engine
 from tab_organize import OrganizeTab
@@ -25,6 +26,12 @@ class RecoverySafetyTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        coordinator = mock.patch.object(
+            library_jobs, "coordinator",
+            library_jobs.LibraryJobCoordinator(self.root / "library_jobs.lock"),
+        )
+        coordinator.start()
+        self.addCleanup(coordinator.stop)
         self.library = self.root / "library"
         self.library.mkdir()
         for name, value in (
@@ -130,8 +137,9 @@ class RecoverySafetyTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX mode bits require a native POSIX filesystem")
     def test_move_preserves_posix_read_permissions(self):
-        source = self.library / "kick.wav"
-        source.write_bytes(b"audio")
+        source = self.library / "rack.adg"
+        source.write_bytes(b"preset")
+        original = source.read_bytes()
         source.chmod(0o640)
         destination = self.root / "output"
         done = threading.Event()
@@ -145,8 +153,8 @@ class RecoverySafetyTests(unittest.TestCase):
         self.assertTrue(done.wait(5))
         sorter.worker_thread.join(5)
         self.assertEqual([], sorter.operation_errors)
-        output = next(destination.rglob("kick.wav"))
-        self.assertEqual(b"audio", output.read_bytes())
+        output = next(destination.rglob("rack.adg"))
+        self.assertEqual(original, output.read_bytes())
         self.assertEqual(0o640, output.stat().st_mode & 0o777)
 
     def test_pipeline_scan_failure_reports_error_and_moves_nothing(self):
@@ -279,17 +287,126 @@ class RecoverySafetyTests(unittest.TestCase):
         ), mock.patch.object(sorter_engine.os.path, "expanduser", return_value=str(support)):
             self.assertEqual(str(support / "library_config.json"), sorter_engine._runtime_file("library_config.json"))
             self.assertEqual(str(support / "library_assets.db"), sorter_engine._runtime_file("library_assets.db"))
-        self.assertTrue(support.is_dir())
 
 
 class RecoveryUiTests(unittest.TestCase):
-    setUp = app_fixture.WindowsReleaseAcceptanceTests.setUp
     close_app = app_fixture.WindowsReleaseAcceptanceTests.close_app
     wait = app_fixture.WindowsReleaseAcceptanceTests.wait
 
+    def setUp(self):
+        app_fixture.WindowsReleaseAcceptanceTests.setUp(self)
+        self.app._startup_recovery_thread.join(timeout=5)
+        self.wait(lambda: not self.app._startup_recovery_pending)
+
+    def test_startup_recovery_runs_in_background_and_reports_success(self):
+        thread = self.app._startup_recovery_thread
+        thread.join(timeout=5)
+        self.app.update()
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(self.app._startup_recovery_pending)
+
+        with mock.patch.object(
+            sorter_engine, "recover_startup_transfers",
+            return_value={"journals_found": 1, "recovered": 1, "errors": []},
+        ) as recovery, mock.patch("tab_matrix.messagebox.showinfo") as notice:
+            self.app._startup_recovery_pending = True
+            self.app._start_startup_recovery()
+            self.wait(lambda: not self.app._startup_recovery_pending)
+
+        recovery.assert_called_once_with(str(self.library))
+        notice.assert_called_once()
+        self.assertIn("1 unfinished file change was restored", notice.call_args.args[1])
+
+    def test_startup_warns_about_tag_recovery_and_defers_transfers(self):
+        with mock.patch.object(
+            ableton_tags, "find_tag_edit_recovery", return_value=["pending-tag.json"]
+        ), mock.patch.object(sorter_engine, "recover_startup_transfers") as transfers, mock.patch(
+            "tab_matrix.messagebox.showwarning"
+        ) as warning:
+            self.app._startup_recovery_pending = True
+            self.app._start_startup_recovery()
+            self.wait(lambda: not self.app._startup_recovery_pending)
+        transfers.assert_not_called()
+        self.assertIn("History / Recovery", warning.call_args.args[1])
+        self.assertIn("pending-tag.json", warning.call_args.args[1])
+
+    def test_history_recovery_scan_shows_progress_and_can_stop_at_minimum_size(self):
+        entered, release = threading.Event(), threading.Event()
+        def scan(_root, *, stop):
+            entered.set()
+            release.wait(5)
+            if stop():
+                raise ableton_tags.RecoveryScanStopped("Recovery check stopped. No files were changed.")
+            return []
+        self.app.open_history_recovery()
+        window = self.app._history_window
+        window.geometry("700x360")
+        self.app.update()
+        page = self.app.organize_panel
+        try:
+            with mock.patch.object(sorter_engine, "find_library_recovery", side_effect=scan), mock.patch(
+                "tab_organize.show_notice"
+            ) as notice:
+                page.scan_transfer_recovery()
+                self.wait(lambda: entered.is_set())
+                self.app.update()
+                self.assertTrue(self.app._history_recovery_indicator.winfo_ismapped())
+                self.assertTrue(self.app._history_recovery_stop.winfo_ismapped())
+                self.assertLessEqual(
+                    self.app._history_recovery_stop.winfo_rootx()
+                    + self.app._history_recovery_stop.winfo_width(),
+                    window.winfo_rootx() + window.winfo_width(),
+                )
+                self.app._history_recovery_stop.invoke()
+                release.set()
+                self.wait(lambda: not page._job_pending)
+                self.assertIn("No files were changed", notice.call_args.args[2])
+                self.assertFalse(self.app._history_recovery_indicator.winfo_ismapped())
+        finally:
+            release.set()
+
+    def test_history_recovery_shows_unstoppable_progress_and_conflicts(self):
+        entered, release = threading.Event(), threading.Event()
+        def recover(_paths):
+            entered.set()
+            release.wait(5)
+            return {"recovered": 0, "committed_tags": 0, "errors": ["changed sidecar"]}
+        self.app.open_history_recovery()
+        window = self.app._history_window
+        window.geometry("700x360")
+        page = self.app.organize_panel
+        page._recovery_checked_transfers = True
+        try:
+            with mock.patch.object(sorter_engine, "recover_library_changes", side_effect=recover), mock.patch(
+                "tab_organize.ask_confirm", return_value=True
+            ) as confirm, mock.patch("tab_organize.show_notice") as notice:
+                page.show_transfer_recovery(["pending-tag.json"])
+                self.wait(lambda: entered.is_set())
+                self.app.update()
+                self.assertIn("cannot be stopped safely", confirm.call_args.args[2])
+                self.assertTrue(self.app._history_recovery_indicator.winfo_ismapped())
+                self.assertFalse(self.app._history_recovery_stop.winfo_ismapped())
+                self.assertIn("cannot be stopped", self.app._history_recovery_status.cget("text"))
+                release.set()
+                self.wait(lambda: not page._job_pending)
+                self.assertEqual("Recovery needs review", notice.call_args.kwargs["heading"])
+                self.assertFalse(self.app._history_recovery_indicator.winfo_ismapped())
+        finally:
+            release.set()
+
+    def test_startup_migration_failure_releases_process_lock(self):
+        with mock.patch.object(
+            sorter_engine, "initialize_runtime_storage", side_effect=OSError("migration fixture")
+        ), mock.patch("tab_matrix.messagebox.showerror") as error:
+            self.app.__class__()
+        error.assert_called_once()
+        lease = library_jobs.coordinator.claim("verify lock release")
+        self.assertIsNotNone(lease)
+        lease.release()
+
     def test_cleanup_button_keeps_requested_size_with_long_backup_path_on_resize(self):
         page = self.app.organize_panel
-        self.app.tab_notebook.select(page)
+        self.app.open_library_workflow("organize")
         page.backup_location_var.set("Backup folder: " + str(self.library / ("long-folder-name-" * 12)))
         for width, height in ((1180, 760), (1020, 700), (1400, 800), (1020, 700)):
             self.app.geometry(f"{width}x{height}")
@@ -304,8 +421,8 @@ class RecoveryUiTests(unittest.TestCase):
                     button.master.winfo_rootx() + button.master.winfo_width(),
                 )
                 self.assertGreaterEqual(
-                    page.lbl_backup_location.winfo_rooty(),
-                    button.winfo_rooty() + button.winfo_height(),
+                    button.winfo_rooty(),
+                    page.lbl_backup_location.winfo_rooty() + page.lbl_backup_location.winfo_height(),
                 )
 
     def test_shutdown_waits_for_blocked_undo_and_does_not_interrupt_recovery(self):
@@ -339,7 +456,8 @@ class RecoveryUiTests(unittest.TestCase):
     def test_backup_failure_requires_explicit_bypass_on_main_thread(self):
         page = self.app.organize_panel
         page.library_dir_var.set(str(self.library))
-        with mock.patch.object(page, "run_safeguard_archiver_thread", side_effect=OSError("disk full")), mock.patch(
+        self.preview_cleanup()
+        with mock.patch("tab_organize.ask_confirm", return_value=True), mock.patch.object(page, "run_safeguard_archiver_thread", side_effect=OSError("disk full")), mock.patch(
             "tab_organize.messagebox.askyesno", return_value=False
         ) as question, mock.patch.object(page, "kickoff_sorting_engine") as sort:
             page.execute_library_restructure()
@@ -348,6 +466,112 @@ class RecoveryUiTests(unittest.TestCase):
         self.assertIn("disk full", question.call_args.args[1])
         sort.assert_not_called()
         self.assertEqual("normal", page.btn_execute.cget("state"))
+        self.assertIsNone(library_jobs.coordinator.active_label)
+
+    def test_backup_completion_keeps_ownership_until_cleanup_starts(self):
+        page = self.app.organize_panel
+        page.library_dir_var.set(str(self.library))
+        self.preview_cleanup()
+        with mock.patch("tab_organize.ask_confirm", return_value=True), mock.patch("tab_organize.messagebox.showinfo"), mock.patch(
+            "tab_organize.messagebox.showwarning"
+        ):
+            page.execute_library_restructure()
+            self.app._background_jobs[-1][0].join(3)
+            self.assertIsNotNone(library_jobs.coordinator.active_label)
+            self.assertIsNone(library_jobs.coordinator.claim("Rival import"))
+            def finish():
+                if page.has_pending_job():
+                    self.app.after(10, finish)
+                else:
+                    self.app.quit()
+            timeout = self.app.after(5000, self.app.quit)
+            self.app.after(10, finish)
+            self.app.mainloop()
+            self.app.after_cancel(timeout)
+            self.assertFalse(page.has_pending_job())
+        self.assertIsNone(library_jobs.coordinator.active_label)
+        self.assertIsNone(page._cleanup_lease)
+        self.assertEqual([], page.active_sorter.operation_errors)
+        self.assertEqual([], self.callbacks)
+
+    def test_shutdown_releases_backup_ownership_without_starting_cleanup(self):
+        page = self.app.organize_panel
+        page.library_dir_var.set(str(self.library))
+        self.preview_cleanup()
+        with mock.patch("tab_organize.ask_confirm", return_value=True), mock.patch.object(
+            page, "run_safeguard_archiver_thread", return_value=(str(self.library), "fixture-backup.zip")
+        ), mock.patch.object(page, "kickoff_sorting_engine") as sort:
+            page.execute_library_restructure()
+            self.app._background_jobs[-1][0].join(3)
+            with mock.patch.object(self.app, "destroy") as destroy:
+                self.app.request_graceful_shutdown()
+                deadline = time.monotonic() + 5
+                while not destroy.called and time.monotonic() < deadline:
+                    self.app.update()
+                    time.sleep(0.01)
+                destroy.assert_called_once()
+            sort.assert_not_called()
+        self.assertIsNone(library_jobs.coordinator.active_label)
+        self.assertFalse(page.has_pending_job())
+        self.assertEqual([], self.callbacks)
+
+    def test_backup_thread_start_failure_does_not_leave_app_busy(self):
+        page = self.app.organize_panel
+        page.library_dir_var.set(str(self.library))
+        self.preview_cleanup()
+        with mock.patch("tab_organize.ask_confirm", return_value=True), mock.patch.object(
+            threading.Thread, "start", side_effect=RuntimeError("cannot start backup")
+        ), mock.patch("tab_organize.messagebox.askyesno", return_value=False) as question:
+            page.execute_library_restructure()
+            self.wait(lambda: not page.has_pending_job())
+        question.assert_called_once()
+        self.assertIn("cannot start backup", question.call_args.args[1])
+        self.assertIsNone(library_jobs.coordinator.active_label)
+        self.assertEqual("normal", page.btn_execute.cget("state"))
+
+    def preview_cleanup(self):
+        page = self.app.organize_panel
+        with mock.patch("tab_organize.themed_dialog", return_value=False):
+            page.preview_cleanup()
+            def finish():
+                if page.has_pending_job():
+                    self.app.after(10, finish)
+                else:
+                    self.app.quit()
+            timeout = self.app.after(5000, self.app.quit)
+            self.app.after(10, finish)
+            self.app.mainloop()
+            self.app.after_cancel(timeout)
+        self.assertFalse(page.has_pending_job())
+        self.assertIsNotNone(page.reviewed_plan)
+        self.assertEqual([], page.preview_sorter.operation_errors)
+        self.assertEqual([], self.callbacks)
+
+    def test_active_library_selection_persists_and_updates_every_tab(self):
+        selected = self.root / "selected-library"
+        selected.mkdir()
+        with mock.patch("gui_theme.messagebox.showwarning"):
+            self.assertTrue(self.app.set_active_library(str(selected)))
+        self.wait(lambda: not self.app.tags_panel._refresh_running)
+        expected = os.path.normpath(str(selected))
+        self.assertEqual(expected, gui_theme.USER_LIBRARY_PATH)
+        self.assertEqual(expected, self.app.active_library_var.get())
+        self.assertEqual(expected, self.app.import_dashboard.dest_dir_var.get())
+        self.assertEqual(expected, self.app.organize_panel.library_dir_var.get())
+        self.assertEqual(expected, sorter_engine.load_external_config()["ACTIVE_LIBRARY_PATH"])
+        self.assertEqual([], self.callbacks)
+
+    def test_active_library_change_is_refused_while_a_writer_is_active(self):
+        selected = self.root / "blocked-library"
+        selected.mkdir()
+        old = gui_theme.USER_LIBRARY_PATH
+        with library_jobs.coordinator.claim("Import"), mock.patch(
+            "gui_theme.messagebox.showwarning"
+        ) as notice:
+            self.assertFalse(self.app.set_active_library(str(selected)))
+        self.assertEqual(old, gui_theme.USER_LIBRARY_PATH)
+        self.assertNotEqual(os.path.normpath(str(selected)), self.app.organize_panel.library_dir_var.get())
+        notice.assert_called_once()
 
     def test_organize_operations_cannot_overlap_a_sort_or_preview(self):
         page = self.app.organize_panel
@@ -361,6 +585,7 @@ class RecoveryUiTests(unittest.TestCase):
                     page.scan_nested_folders()
                     page.repair_nested_folders()
                     page.undo_last_cleanup()
+                    page.scan_transfer_recovery()
                     page.preview_cleanup()
                     page.execute_library_restructure()
                 finally:
@@ -414,6 +639,9 @@ class RecoveryUiTests(unittest.TestCase):
             connection.execute(
                 "INSERT INTO asset_tags VALUES (?, 'legacy-label', 1, 'personal')", (str(self.sample),)
             )
+            connection.execute(
+                "INSERT INTO asset_tags VALUES (?, 'name:visible', 1, 'generated')", (str(self.sample),)
+            )
         connection.close()
         browser._open_discovery_filters()
         dialog = next(
@@ -428,7 +656,14 @@ class RecoveryUiTests(unittest.TestCase):
                 if result is not None:
                     return result
             return None
-        choices = find_list(dialog).get(0, "end")
+        listing = find_list(dialog)
+        deadline = time.monotonic() + 5
+        while str(listing.cget("state")) != "normal" and time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.01)
+        self.assertEqual("normal", str(listing.cget("state")))
+        choices = listing.get(0, "end")
+        self.assertTrue(any("name:visible" in choice for choice in choices))
         self.assertFalse(any("legacy-label" in choice for choice in choices))
         self.assertNotIn("legacy-label", sorter_engine.get_asset_tags(str(self.sample)))
         dialog.destroy()

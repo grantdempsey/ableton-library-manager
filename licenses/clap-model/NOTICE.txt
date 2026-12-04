@@ -1,0 +1,21 @@
+Sound listening model
+=====================
+
+File: sound-listening/audio.int8.onnx (bundled with Ableton Library Manager)
+Model: LAION CLAP (HTSAT, unfused) audio encoder, converted to ONNX and int8-quantised
+Source: https://huggingface.co/codebucketsolutions/clap-htsat-unfused-onnx
+Revision: 59c01294eefe1dec2978aebbd6494c7eb1def888
+SHA-256: 8a0a1b9830c29ba5c6eafecbf9ea1d91b93da247b257d71831ff3b975a91e0c0
+Original model: https://github.com/LAION-AI/CLAP
+License: Apache License 2.0 (see LICENSE in this folder)
+
+The model runs only on this computer. It is used unchanged.
+
+audio_category_references.json contains normalized text embeddings generated
+with the paired text.onnx and tokenizer.json from the same pinned revision.
+Text encoder SHA-256: 4a9109870ef9d8c059726596b866dfa896f80b2bb42b0dbecd60943632a55af0
+Tokenizer SHA-256: 77ef92283d67f0d97e1454909a964afcbfa2019f0fb9f18f8e88d5c25c3ba729
+The prompts and provenance are included in that JSON. Regenerate with
+generate_category_references.py and the paired files (NumPy, ONNX Runtime,
+and tokenizers are required only for generation). The text encoder and
+tokenizer are not needed or shipped at runtime. No user audio was used.

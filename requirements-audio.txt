@@ -1,0 +1,6 @@
+soundfile==0.14.0
+sounddevice==0.5.6
+numpy==2.4.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
+onnxruntime==1.23.2; sys_platform == "darwin" and platform_machine == "x86_64"
+onnxruntime==1.32.0; sys_platform != "darwin" or platform_machine != "x86_64"

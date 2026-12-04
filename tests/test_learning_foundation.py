@@ -1,7 +1,10 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+from copy import deepcopy
+from unittest import mock
 
 import sorter_engine
 
@@ -9,12 +12,20 @@ import sorter_engine
 class LearningFoundationTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.original_config_file = sorter_engine.CONFIG_FILE
-        self.original_enabled = sorter_engine.SMART_LEARNING_ENABLED
-        self.original_bpm_ranges = sorter_engine.BPM_RANGES
-        self.original_drum_keywords = sorter_engine.DRUM_KEYWORDS
-        self.original_rule_metadata = sorter_engine.RULE_METADATA
-        self.original_asset_index_file = sorter_engine.ASSET_INDEX_FILE
+        self.addCleanup(self.temp_dir.cleanup)
+        config_fields = (
+            "CONFIG_FILE", "ASSET_INDEX_FILE", "BPM_RANGES", "DRUM_KEYWORDS",
+            "SYNTH_EXTS", "NATIVE_EXTS", "IGNORED_DIRECTORIES", "RULE_METADATA",
+            "SMART_LEARNING_ENABLED", "LEARNING_COUNTS", "LEARNED_RULE_CANDIDATES",
+            "LOOP_LAYOUT", "LOOP_ROLE_HINTS", "LOOP_ROLE_CANDIDATES",
+            "ACTIVE_LIBRARY_PATH", "BLOAT_COLD_STORAGE_PATH", "CONFIG_LOAD_ERROR",
+            "XO_CONFIG_LOAD_ERROR",
+        )
+        patcher = mock.patch.multiple(sorter_engine, **{
+            name: deepcopy(getattr(sorter_engine, name)) for name in config_fields
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
         sorter_engine.CONFIG_FILE = os.path.join(self.temp_dir.name, "library_config.json")
         sorter_engine.ASSET_INDEX_FILE = os.path.join(self.temp_dir.name, "library_assets.db")
         sorter_engine.SMART_LEARNING_ENABLED = True
@@ -23,20 +34,21 @@ class LearningFoundationTests(unittest.TestCase):
         with open(sorter_engine.CONFIG_FILE, "w", encoding="utf-8") as config_file:
             json.dump({}, config_file)
 
-    def tearDown(self):
-        sorter_engine.CONFIG_FILE = self.original_config_file
-        sorter_engine.SMART_LEARNING_ENABLED = self.original_enabled
-        sorter_engine.BPM_RANGES = self.original_bpm_ranges
-        sorter_engine.DRUM_KEYWORDS = self.original_drum_keywords
-        sorter_engine.RULE_METADATA = self.original_rule_metadata
-        sorter_engine.ASSET_INDEX_FILE = self.original_asset_index_file
-        self.temp_dir.cleanup()
-
     def test_generated_pattern_is_safe_and_matches_token_prefix(self):
         pattern = sorter_engine.build_learned_rule_pattern("rim.shot")
 
         self.assertRegex("rim.shot_v2", pattern)
         self.assertNotRegex("rimXshot_v2", pattern)
+
+    def test_learning_preference_changes_only_after_successful_save(self):
+        sorter_engine.set_smart_learning_enabled(False)
+        self.assertFalse(sorter_engine.SMART_LEARNING_ENABLED)
+        with open(sorter_engine.CONFIG_FILE, encoding="utf-8") as handle:
+            self.assertFalse(json.load(handle)["SMART_LEARNING_ENABLED"])
+        with mock.patch.object(sorter_engine, "_write_config", side_effect=OSError("denied")):
+            with self.assertRaisesRegex(OSError, "denied"):
+                sorter_engine.set_smart_learning_enabled(True)
+        self.assertFalse(sorter_engine.SMART_LEARNING_ENABLED)
 
     def test_invalid_config_is_recovered_from_backup(self):
         valid_config = {
@@ -125,6 +137,7 @@ class LearningFoundationTests(unittest.TestCase):
         self.assertTrue(all(c["status"] == "pending" for c in sorter_engine.LEARNED_RULE_CANDIDATES))
         sorter_engine.review_learning_candidate("quasar", "Snares", "rejected")
         self.assertEqual("rejected", sorter_engine.LEARNED_RULE_CANDIDATES[1]["status"])
+        self.assertEqual("dismissed", sorter_engine.LEARNED_RULE_CANDIDATES[1]["decision_reason"])
 
     def test_approving_candidate_activates_only_that_rule(self):
         sorter_engine.record_learning_evidence([("rimshot", "Snares")] * 20)
@@ -175,13 +188,11 @@ class LearningFoundationTests(unittest.TestCase):
         self.assertTrue(os.path.exists(sample_path))
         self.assertFalse(os.path.exists(os.path.join(destination, "Samples")))
         self.assertEqual(1, len(sorter.preview_records))
-        self.assertEqual("filename_rule", sorter.preview_records[0]["reason"])
-        self.assertEqual(0.95, sorter.preview_records[0]["confidence"])
+        self.assertEqual("filename_override", sorter.preview_records[0]["reason"])
+        self.assertEqual(1.0, sorter.preview_records[0]["confidence"])
         self.assertIn("category:Kicks", sorter.preview_records[0]["tags"])
 
-        indexed = sorter_engine.get_indexed_asset(sample_path)
-        self.assertEqual("filename_rule", indexed["reason"])
-        self.assertIn("category:Kicks", indexed["tags"])
+        self.assertFalse(os.path.exists(sorter_engine.ASSET_INDEX_FILE))
 
     def test_cancelled_sorter_leaves_file_untouched(self):
         source = os.path.join(self.temp_dir.name, "incoming")
@@ -327,7 +338,7 @@ class LearningFoundationTests(unittest.TestCase):
 
     def test_advanced_asset_search_supports_filters_and_exclusions(self):
         assets = [
-            ("dark_loop_120bpm.wav", ["favorite", "type:loop", "bpm:120", "key:Am"]),
+            ("dark_loop_120bpm_Am.wav", ["favorite", "type:loop", "bpm:120", "key:Am"]),
             ("bright_loop_120bpm.wav", ["type:loop", "bpm:120", "key:C"]),
             ("dark_kick.wav", ["favorite", "role:kick"]),
         ]
@@ -340,7 +351,7 @@ class LearningFoundationTests(unittest.TestCase):
         results = sorter_engine.list_indexed_assets(
             'tag:favorite type:loop bpm:120 key:Am -bright'
         )
-        self.assertEqual(["dark_loop_120bpm.wav"], [row["filename"] for row in results])
+        self.assertEqual(["dark_loop_120bpm_Am.wav"], [row["filename"] for row in results])
 
     def test_asset_search_matches_multiple_words_across_asset_details(self):
         asset_path = os.path.join(self.temp_dir.name, "Dark_Kick_Reference.wav")
@@ -385,11 +396,9 @@ class LearningFoundationTests(unittest.TestCase):
         )
         sorter.process_single_file(source, "mystery.wav")
 
-        self.assertEqual(
-            os.path.join(self.temp_dir.name, "library", "Samples", "One-Shots", "Other One-Shots"),
-            sorter.preview_records[0]["destination"]
-        )
-        self.assertEqual("audio_fallback", sorter.preview_records[0]["reason"])
+        self.assertEqual([], sorter.preview_records)
+        self.assertEqual("audio_category_unavailable", sorter.skipped_records[0]["reason"])
+        self.assertTrue(os.path.isfile(sample_path))
 
     def test_retired_loop_tag_does_not_force_loop_routing(self):
         source = os.path.join(self.temp_dir.name, "incoming")
@@ -413,7 +422,8 @@ class LearningFoundationTests(unittest.TestCase):
         )
         sorter.process_single_file(source, "mystery_120bpm_Am.wav")
 
-        self.assertNotEqual("routing_tag", sorter.preview_records[0]["reason"])
+        self.assertEqual([], sorter.preview_records)
+        self.assertEqual("audio_category_unavailable", sorter.skipped_records[0]["reason"])
 
     def test_reorganizing_already_sorted_file_is_a_no_op(self):
         library = os.path.join(self.temp_dir.name, "library")
@@ -438,7 +448,7 @@ class LearningFoundationTests(unittest.TestCase):
             os.path.exists(os.path.join(library, "Samples", "One-Shots", "Other One-Shots", "heavy_kick.wav"))
         )
 
-    def test_nested_organized_path_is_never_deleted_in_move_mode(self):
+    def test_nested_organized_path_is_not_moved_during_preview(self):
         library = os.path.join(self.temp_dir.name, "library")
         nested_dir = os.path.join(library, "Samples", "Loops", "Nested", "Loops")
         os.makedirs(nested_dir)
@@ -452,11 +462,13 @@ class LearningFoundationTests(unittest.TestCase):
 
         sorter = sorter_engine.ParallelLibrarySorter(
             library, library, ImmediateWindow(), lambda _message: None,
-            lambda _stats, _copy_mode: None, copy_mode=False, preview_only=False
+            lambda _stats, _copy_mode: None, copy_mode=False, preview_only=True
         )
         sorter.process_single_file(nested_dir, "loop.wav")
 
         self.assertTrue(os.path.exists(sample_path))
+        self.assertEqual(os.path.join(library, "Samples", "Loops", "Nested", "loop.wav"),
+                         sorter.preview_records[0]["destination_path"])
 
     def test_nested_folder_scan_proposes_flattened_destination(self):
         library = os.path.join(self.temp_dir.name, "library")
@@ -497,6 +509,35 @@ class LearningFoundationTests(unittest.TestCase):
             self.assertEqual(b"original", destination_file.read())
         self.assertTrue(os.path.exists(source))
 
+    def test_nested_repair_reports_skipped_progress_and_stops_before_next_file(self):
+        source = os.path.join(self.temp_dir.name, "source.wav")
+        destination = os.path.join(self.temp_dir.name, "destination.wav")
+        next_source = os.path.join(self.temp_dir.name, "next.wav")
+        for path in (source, destination, next_source):
+            with open(path, "wb") as file:
+                file.write(b"audio")
+        stop = threading.Event()
+        progress = []
+
+        def on_progress(completed, total):
+            progress.append((completed, total))
+            stop.set()
+
+        result = sorter_engine.repair_nested_folder_files([
+            {"source": source, "destination": destination},
+            {"source": next_source, "destination": os.path.join(self.temp_dir.name, "next-fixed.wav")},
+        ], cancel_event=stop, progress_callback=on_progress)
+        self.assertEqual([(1, 2)], progress)
+        self.assertEqual(1, result["skipped"])
+        self.assertEqual(0, result["moved"])
+        self.assertTrue(os.path.isfile(source))
+        self.assertTrue(os.path.isfile(next_source))
+
+    def test_nested_scan_does_not_treat_inaccessible_folders_as_no_repairs(self):
+        with mock.patch.object(sorter_engine.os, "scandir", side_effect=PermissionError("Cannot verify folder")):
+            with self.assertRaisesRegex(PermissionError, "Cannot verify folder"):
+                sorter_engine.find_nested_folder_repairs(self.temp_dir.name)
+
     def test_disabled_rule_is_not_used_for_classification(self):
         sorter_engine.RULE_METADATA = {r"\bkick(s)?\b": {
             "priority": 100, "enabled": False, "exclude": []
@@ -517,6 +558,11 @@ class LearningFoundationTests(unittest.TestCase):
         self.assertEqual(r"\bkick(s)?\b", rules[1][0])
 
     def test_rule_metadata_update_persists_without_dropping_rule(self):
+        with open(sorter_engine.CONFIG_FILE, "w", encoding="utf-8") as config_file:
+            json.dump({
+                "DRUM_KEYWORDS": sorter_engine.DRUM_KEYWORDS,
+                "RULE_METADATA": sorter_engine.RULE_METADATA,
+            }, config_file)
         sorter_engine.set_rule_metadata(
             r"\bkick(s)?\b", enabled=False, priority=120, exclude=[r"\bloop\b"]
         )
@@ -530,6 +576,11 @@ class LearningFoundationTests(unittest.TestCase):
     def test_toggling_rule_keeps_implicit_priority(self):
         sorter_engine.DRUM_KEYWORDS = {r"\bkick\b": "Kicks", r"\bsnare\b": "Snares"}
         sorter_engine.RULE_METADATA = {r"\bsnare\b": {"priority": 1, "enabled": True, "exclude": []}}
+        with open(sorter_engine.CONFIG_FILE, "w", encoding="utf-8") as config_file:
+            json.dump({
+                "DRUM_KEYWORDS": sorter_engine.DRUM_KEYWORDS,
+                "RULE_METADATA": sorter_engine.RULE_METADATA,
+            }, config_file)
         sorter_engine.set_rule_metadata(r"\bsnare\b", enabled=False)
         sorter_engine.set_rule_metadata(r"\bsnare\b", enabled=True)
         self.assertEqual(1, sorter_engine.RULE_METADATA[r"\bsnare\b"]["priority"])
