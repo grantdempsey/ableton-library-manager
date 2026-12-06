@@ -8,15 +8,16 @@ Unsigned/ad-hoc signatures do not establish trusted publisher identity.
 
 ## Current checkout and release gates
 
-The release-candidate version covered by this checklist is **v2.2.0-rc.12**.
-It was [published as an unsigned prerelease](https://github.com/grantdempsey/ableton-library-manager/releases/tag/v2.2.0-rc.12)
-from immutable source `ca7f17a657515b20b531fcf8b4e6c6bae9f1987f`.
-The [tagged workflow](https://github.com/grantdempsey/ableton-library-manager/actions/runs/47325745502)
-passed all Windows and both macOS automated gates. The three public downloads
-also passed checksum, CRC, architecture and exact source-manifest verification.
-See [RELEASE-HANDOFF.md](RELEASE-HANDOFF.md) for the recorded hashes and remaining
-hands-on checks. This repository checklist records publication afterward;
-the downloadable checklist remains the unchanged tagged copy.
+The release-candidate version covered by this checklist is **v2.2.0-rc.13**.
+It adds Library Favorites-selection and Collections-scrollbar fixes. Windows
+and both macOS validation workflows, packaged checks and matching source
+identities are required before publication. Hands-on checks below remain
+separate from automated validation.
+
+The previous [v2.2.0-rc.12 prerelease](https://github.com/grantdempsey/ableton-library-manager/releases/tag/v2.2.0-rc.12)
+remains at source `ca7f17a657515b20b531fcf8b4e6c6bae9f1987f`; its verified
+downloads are unchanged. See [RELEASE-HANDOFF.md](RELEASE-HANDOFF.md) for its
+recorded hashes and outstanding checks.
 
 ### Dependency and preparation history
 

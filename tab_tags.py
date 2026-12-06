@@ -346,17 +346,22 @@ class TagsTab(ttk.Frame):
             highlightbackground=theme["border"], highlightcolor=theme["border"]
         )
         browser.add(sidebar, minsize=150, width=200, stretch="never")
-        self.collection_list = tk.Listbox(
-            sidebar, height=3, bg=theme["bg_field"], fg=theme["fg_light"],
-            selectbackground=theme["tag_enabled"], selectforeground="white",
-            relief="flat", highlightthickness=0, activestyle="none",
-            exportselection=False
-        )
         tk.Label(
             sidebar, text="Collections", bg=theme["bg_field"], fg=theme["fg_muted"],
             font=("Segoe UI", 9, "bold"), anchor="w"
         ).pack(fill="x", padx=10, pady=(6, 4))
-        self.collection_list.pack(fill="x", padx=5)
+        collection_frame = tk.Frame(sidebar, bg=theme["bg_field"])
+        collection_frame.pack(fill="x", padx=5)
+        self.collection_scrollbar = ttk.Scrollbar(collection_frame, orient="vertical")
+        self.collection_scrollbar.pack(side="right", fill="y")
+        self.collection_list = tk.Listbox(
+            sidebar, height=3, bg=theme["bg_field"], fg=theme["fg_light"],
+            selectbackground=theme["tag_enabled"], selectforeground="white",
+            relief="flat", highlightthickness=0, activestyle="none",
+            exportselection=False, yscrollcommand=self.collection_scrollbar.set
+        )
+        self.collection_list.pack(in_=collection_frame, side="left", fill="x", expand=True)
+        self.collection_scrollbar.configure(command=self.collection_list.yview)
         self.collection_list.bind("<<ListboxSelect>>", self._collection_selected)
         tk.Label(
             sidebar, text="Tags", bg=theme["bg_field"], fg=theme["fg_muted"],
@@ -2902,7 +2907,9 @@ class TagsTab(ttk.Frame):
             return False
         with lease:
             sorter_engine.bulk_update_asset_tags(paths, "favorite", remove=remove)
-        if remove and (self.favorites_only or self.active_tag_filter == "favorite"):
+        if remove and (
+            len(paths) > 1 or self.favorites_only or self.active_tag_filter == "favorite"
+        ):
             self._discard_selection(paths)
         self._render_results(refresh_sidebar=True)
         self.winfo_toplevel().event_generate("<<LibraryChanged>>", when="tail")

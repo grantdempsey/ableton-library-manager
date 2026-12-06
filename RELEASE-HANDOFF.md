@@ -1,6 +1,15 @@
 # Current release handoff
 
-Updated December 4, 2026 (local audit).
+Updated December 6, 2026.
+
+## rc.13 preparation
+
+The next unsigned release candidate adds the Library Favorites-selection and
+Collections-scrollbar fixes. The local Windows source suite passed 1,575 tests
+with seven skips before the version bump. The tagged publication workflow must
+validate Windows and both macOS targets and verify all package identities before
+publishing; do not treat rc.13 as published before that workflow succeeds.
+The rc.12 tag and downloads remain unchanged.
 
 ## Published unsigned prerelease — December 4, 2026
 

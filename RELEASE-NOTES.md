@@ -1,14 +1,21 @@
-# v2.2.0-rc.12
+# v2.2.0-rc.13
 
 This is an **unsigned prerelease for testing**, not a signed/notarized stable
 distribution. Keep normal OS protections enabled. If the app is blocked, record
 the message; do not disable protections or remove quarantine.
 
-These notes describe rc.12, not the older published rc.9 downloads. Release
+This candidate replaces neither the rc.12 tag nor its downloads. Release
 publication requires Windows and both macOS validation jobs to pass for the
 same clean source revision.
 
 ## What's new
+
+- After removing Favorites from a multi-sound selection in Library, the
+  completed selection clears so a newly selected sound can be played. Cancelled
+  or failed updates keep the selection.
+- The Library Collections list has a visible scrollbar for its remaining choices.
+
+## Earlier rc.12 changes
 
 - Corrected release dependency pins for Python 3.11 and Intel Macs. Intel Mac
   packages use Python 3.13 and ONNX Runtime 1.23.2. Apple Silicon uses Python

@@ -848,6 +848,7 @@ preview. MIDI is not auto-played.
 - Choose **Loops**, enter `live:none`, and press Enter to find loops without
   manual Live tags. This does not mean they have no automatic tags.
 
+Use the scrollbar beside **Collections** to see the remaining choices.
 Use **Clear all** to remove active search and filters. **Rescan library** finds
 new or removed sounds without moving audio.
 **Auto-check saved tag edits** is on by default and reads tags saved with each sound.
@@ -855,6 +856,8 @@ It does not replace **Reload tags from Live**, which also reads Live's automatic
 Playback and Find related sounds remain beside the waveform.
 Right-click sounds for **Edit Live tags…**, **Add to Favorites**, **Remove from Favorites**,
 or **Move to quarantine…**; these replace the inspector buttons.
+After removing Favorites from multiple selected sounds, the selection clears so
+you can select and play another sound; cancelled or failed updates keep it.
 Right-click an already-selected sound to act on the whole selection. Right-clicking
 a different sound selects it first. Shift+F10 or the Menu key opens the same menu.
 With the sound list focused, Space starts or stops playback and F changes the

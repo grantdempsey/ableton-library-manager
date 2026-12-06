@@ -706,6 +706,8 @@ class LibraryInspectorTests(unittest.TestCase):
             self.tab.bulk_remove_favorite()
         for path in self.paths:
             self.assertNotIn("favorite", sorter_engine.get_asset_tags(path))
+        self.assertEqual(set(), self.tab._selection_paths)
+        self.select(self.paths[:1])
         with self.assertRaisesRegex(ValueError, "App-only tags have been removed"):
             self.tab._update_selected_tag("custom")
         for attribute in ("personal_tag_entry", "personal_tag_list", "add_tag_button", "bulk_add_tag"):
@@ -894,6 +896,79 @@ class LibraryInspectorTests(unittest.TestCase):
         self.select(self.paths[:1])
         self.root.update()
         self.assertFalse(hasattr(self.tab, "unfavorite_button"))
+
+    def test_playback_after_removing_favorites_from_filtered_results(self):
+        sorter_engine.bulk_update_asset_tags(self.paths, "favorite")
+        self.tab._active_collection = "Favorites"
+        self.tab.favorites_only = True
+        self.tab._render_results(load_sidebar=False)
+        self.root.update()
+        self.select(self.paths[:1])
+        self.invoke_sound_action("Remove from Favorites")
+        self.root.update()
+        self.assertNotIn(self.paths[0], self.tab._asset_paths.values())
+        self.select(self.paths[1:])
+        self.assertEqual(self.paths[1:], self.tab._selected_paths())
+        self.assertTrue(self.tab.playback_row.winfo_ismapped())
+        self.assertEqual("normal", self.tab.play_button.cget("state"))
+        with mock.patch.object(self.tab, "_play_sound") as play:
+            self.open_sound_menu().invoke("Play sound")
+        play.assert_called_once_with(self.paths[1])
+
+    def test_playback_after_removing_captured_favorites_across_pages(self):
+        sorter_engine.bulk_update_asset_tags(self.paths, "favorite")
+        self.tab._page_size = 1
+        self.tab._render_results(load_sidebar=False)
+        self.tab._select_all_matching()
+        self.wait_for_select_all()
+        self.assertEqual(set(self.paths), set(self.tab._selected_paths()))
+        with mock.patch("tab_tags.ask_confirm", return_value=True):
+            self.tab.bulk_remove_favorite()
+        self.root.update()
+        self.select(self.paths[:1])
+        self.assertEqual(self.paths[:1], self.tab._selected_paths())
+        self.assertTrue(self.tab.playback_row.winfo_ismapped())
+        with mock.patch.object(self.tab, "_play_sound") as play:
+            self.open_sound_menu().invoke("Play sound")
+        play.assert_called_once_with(self.paths[0])
+
+    def test_failed_or_cancelled_favorite_removal_keeps_selection(self):
+        sorter_engine.bulk_update_asset_tags(self.paths, "favorite")
+        self.tab._page_size = 1
+        self.tab._render_results(load_sidebar=False)
+        self.tab._select_all_matching()
+        self.wait_for_select_all()
+        with mock.patch("tab_tags.ask_confirm", return_value=False):
+            self.tab.bulk_remove_favorite()
+        self.assertEqual(set(self.paths), set(self.tab._selected_paths()))
+        with mock.patch("tab_tags.ask_confirm", return_value=True), \
+                mock.patch.object(sorter_engine, "bulk_update_asset_tags",
+                                  side_effect=ValueError("Could not update favorites")):
+            self.tab.bulk_remove_favorite()
+        self.assertEqual(set(self.paths), set(self.tab._selected_paths()))
+        self.show_error.assert_called_once()
+
+    def test_removing_one_favorite_in_all_sounds_preserves_selection(self):
+        sorter_engine.bulk_update_asset_tags(self.paths[:1], "favorite")
+        self.select(self.paths[:1])
+        self.invoke_sound_action("Remove from Favorites")
+        self.root.update()
+        self.assertEqual(self.paths[:1], self.tab._selected_paths())
+        self.assertTrue(self.tab.playback_row.winfo_ismapped())
+
+    def test_collections_scrollbar_at_minimum_size(self):
+        self.root.geometry("1020x700")
+        self.tab._refresh_collections([], {})
+        self.root.update()
+        scrollbar = self.tab.collection_scrollbar
+        self.assertTrue(scrollbar.winfo_ismapped())
+        self.assertLess(float(scrollbar.get()[1]), 1.0)
+        scrollbar.event_generate("<ButtonPress-1>", x=scrollbar.winfo_width() // 2,
+                                 y=scrollbar.winfo_height() - 3)
+        scrollbar.event_generate("<ButtonRelease-1>", x=scrollbar.winfo_width() // 2,
+                                 y=scrollbar.winfo_height() - 3)
+        self.root.update()
+        self.assertGreater(self.tab.collection_list.yview()[0], 0.0)
 
     def test_library_hints_are_cached_explainable_and_clear_on_multiselection(self):
         ableton_tags.prepare_edit(self.paths[:1], "Sounds|Snare").commit()
